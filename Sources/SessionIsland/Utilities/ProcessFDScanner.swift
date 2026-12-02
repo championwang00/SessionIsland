@@ -121,6 +121,27 @@ enum ProcessFDScanner {
 
     // MARK: - BSD 进程信息（PID 复用防护 / ppid 链）
 
+    /// 进程短名（pbi_name / p_comm）等于任一给定名字的进程（5s 缓存）
+    static func pids(named names: Set<String>) -> [pid_t] {
+        let cacheKey = "name:" + names.sorted().joined(separator: "|")
+        let now = Date().timeIntervalSince1970
+        lock.lock()
+        if let hit = pidCache[cacheKey], now - hit.at < pidCacheTTL {
+            lock.unlock()
+            return hit.pids
+        }
+        lock.unlock()
+        let me = getpid()
+        let result = allPids().filter { pid in
+            guard pid != me, let info = bsdInfo(pid: pid) else { return false }
+            return names.contains(info.name)
+        }
+        lock.lock()
+        pidCache[cacheKey] = (result, now)
+        lock.unlock()
+        return result
+    }
+
     struct BSDInfo {
         let pid: pid_t
         let ppid: pid_t

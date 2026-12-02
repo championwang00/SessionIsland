@@ -70,7 +70,7 @@ final class ViewReceiptStore {
     /// - 仅在无原生回执的客户端 (.claude 纯 CLI / .deepseek) 处于 .completedUnread 时记录点击时间
     func markCardClicked(for item: SessionItem) {
         guard item.phase == .completedUnread else { return }
-        guard item.provider == .claude || item.provider == .deepseek else { return }
+        guard item.provider == .deepseek else { return }
         let now = Date().timeIntervalSince1970
         let ts = max(now, item.updatedAt.timeIntervalSince1970)
 

@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 struct CodexGPTProvider {
@@ -35,9 +36,12 @@ struct CodexGPTProvider {
         }
 
         // 运行态真相源查询失败（锁忙等）→ 返回 nil，由 CollectorCache 复用上一帧，绝不误判为「已停止」
-        guard let activeTurnIds = fetchActiveChatTurns(now: now) else {
+        guard let rawActiveTurnIds = fetchActiveChatTurns(now: now) else {
             return nil
         }
+        // A3：不用时间窗；客户端崩溃残留的 active_chat_turns / rollout open turn 由「宿主进程存活」兜底
+        let hostAlive = isCodexHostAlive()
+        let activeTurnIds = hostAlive ? rawActiveTurnIds : []
         let pendingSuggestionIds = fetchPendingSuggestionThreadIds()
         let unreadInboxByThread = fetchUnreadInboxItems()
         let automationByThread = fetchAutomationRuns()
@@ -66,7 +70,7 @@ struct CodexGPTProvider {
             let hostId = hostInfo?.hostId ?? "local"
             let key = "gpt:\(t.id)"
 
-            let rolloutStatus = inspectRolloutTail(path: t.rolloutPath, now: now)
+            let rolloutStatus = inspectRolloutTail(path: t.rolloutPath, now: now, hostAlive: hostAlive)
             let activeTurn = activeTurnIds.contains(t.id)
             let autoInfo = automationByThread[t.id]
             let inboxInfo = unreadInboxByThread[t.id]
@@ -395,13 +399,7 @@ struct CodexGPTProvider {
         var set = Set<String>()
         for row in rows {
             guard let tid = row["thread_id"]?.stringValue, !tid.isEmpty else { continue }
-            if let obs = DateParser.dateFromUnix(row["observed_at_ms"]?.doubleValue) {
-                if now - obs.timeIntervalSince1970 <= 1800 {
-                    set.insert(tid)
-                }
-            } else {
-                set.insert(tid)
-            }
+            set.insert(tid)
         }
         return set
     }
@@ -540,74 +538,114 @@ struct CodexGPTProvider {
         var isWaitingUserInput: Bool = false
         var lastAgentMessage: String?
         var mtime: Date?
-        var mtimeAge: TimeInterval = 999_999
     }
 
-    private func inspectRolloutTail(path: String, now: TimeInterval) -> RolloutTailStatus {
-        guard !path.isEmpty, let mtime = FileLockProbe.modificationDate(of: path) else {
+    /// 宿主存活：ChatGPT.app（Codex 桌面）或 codex CLI 进程
+    private func isCodexHostAlive() -> Bool {
+        if !NSRunningApplication.runningApplications(withBundleIdentifier: SessionProviderKind.gpt.bundleIdentifier)
+            .filter({ !$0.isTerminated }).isEmpty {
+            return true
+        }
+        return !ProcessFDScanner.pids(named: ["codex", "codex-cli"]).isEmpty
+    }
+
+    private struct ParsedRolloutTail {
+        var openTurn = false
+        var openCalls = Set<String>()
+        var anonymousOpenCall = false
+        var waiting = false
+        var lastAgentMessage: String?
+    }
+
+    private static let tailCacheLock = NSLock()
+    private static var tailCache: [String: (stat: FileLockProbe.StatInfo, parsed: ParsedRolloutTail)] = [:]
+
+    /// A3：rollout 尾部只作「回合是否仍打开」的证据，且必须宿主进程存活；无任何 mtime 时间窗。
+    /// function_call / custom_tool_call 需与 *_output 按 call_id 配对，task_complete / turn_aborted 关闭回合。
+    private func inspectRolloutTail(path: String, now: TimeInterval, hostAlive: Bool) -> RolloutTailStatus {
+        guard !path.isEmpty, let st = FileLockProbe.statInfo(path) else {
             return RolloutTailStatus()
         }
-        let mtimeAge = now - mtime.timeIntervalSince1970
-        guard mtimeAge <= 1800, let tail = FileLockProbe.readTail(path: path, maxBytes: 12_288) else {
-            return RolloutTailStatus(isRunning: false, isWaitingUserInput: false, lastAgentMessage: nil, mtime: mtime, mtimeAge: mtimeAge)
+        var parsed: ParsedRolloutTail
+        Self.tailCacheLock.lock()
+        let hit = Self.tailCache[path]
+        Self.tailCacheLock.unlock()
+        if let hit, hit.stat == st {
+            parsed = hit.parsed
+        } else {
+            parsed = parseRolloutTail(path: path)
+            Self.tailCacheLock.lock()
+            if Self.tailCache.count > 600 { Self.tailCache.removeAll(keepingCapacity: true) }
+            Self.tailCache[path] = (st, parsed)
+            Self.tailCacheLock.unlock()
         }
+        let open = parsed.openTurn || !parsed.openCalls.isEmpty || parsed.anonymousOpenCall
+        return RolloutTailStatus(
+            isRunning: hostAlive && open && !parsed.waiting,
+            isWaitingUserInput: hostAlive && parsed.waiting,
+            lastAgentMessage: parsed.lastAgentMessage,
+            mtime: st.mtime
+        )
+    }
 
-        var isRunning = false
-        var isWaitingInput = false
-        var lastMessage: String?
-
-        let lines = tail.split(separator: "\n", omittingEmptySubsequences: true)
-        for line in lines {
+    private func parseRolloutTail(path: String) -> ParsedRolloutTail {
+        var r = ParsedRolloutTail()
+        guard let tail = FileLockProbe.readTail(path: path, maxBytes: 24_576) else { return r }
+        for line in tail.split(separator: "\n", omittingEmptySubsequences: true) {
             guard let data = line.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let type = obj["type"] as? String else {
+                  let type = obj["type"] as? String,
+                  let payload = obj["payload"] as? [String: Any],
+                  let pType = payload["type"] as? String else {
                 continue
             }
-            if type == "event_msg", let payload = obj["payload"] as? [String: Any],
-               let evType = payload["type"] as? String {
-                switch evType {
-                case "exec_command_begin", "patch_apply_begin":
-                    isRunning = true
-                    isWaitingInput = false
-                case "task_started", "turn_started", "mcp_tool_call_begin", "web_search_begin":
-                    isRunning = true
+            if type == "event_msg" {
+                switch pType {
+                case "task_started", "turn_started":
+                    r.openTurn = true
+                    r.waiting = false
+                case "exec_command_begin", "patch_apply_begin", "mcp_tool_call_begin", "web_search_begin":
+                    r.openTurn = true
+                    r.waiting = false
                 case "request_user_input", "elicitation_request", "exec_approval_request", "apply_patch_approval_request":
-                    isWaitingInput = true
-                    isRunning = false
+                    r.waiting = true
                 case "user_message":
-                    isWaitingInput = false
-                case "task_complete", "turn_aborted", "error":
-                    isRunning = false
-                    isWaitingInput = false
+                    r.waiting = false
+                case "task_complete", "turn_aborted":
+                    r.openTurn = false
+                    r.waiting = false
+                    r.openCalls.removeAll()
+                    r.anonymousOpenCall = false
                     if let msg = payload["last_agent_message"] as? String, !msg.isEmpty {
-                        lastMessage = msg
+                        r.lastAgentMessage = msg
                     }
                 case "agent_message":
                     if let msg = payload["message"] as? String, !msg.isEmpty {
-                        lastMessage = msg
+                        r.lastAgentMessage = msg
                     }
                 default:
                     break
                 }
-            } else if type == "response_item", let payload = obj["payload"] as? [String: Any],
-                      let itemType = payload["type"] as? String {
-                if itemType == "function_call" || itemType == "custom_tool_call" {
-                    isRunning = true
+            } else if type == "response_item" {
+                switch pType {
+                case "function_call", "custom_tool_call", "local_shell_call":
+                    if let cid = payload["call_id"] as? String, !cid.isEmpty {
+                        r.openCalls.insert(cid)
+                    } else {
+                        r.anonymousOpenCall = true
+                    }
+                case "function_call_output", "custom_tool_call_output", "local_shell_call_output":
+                    if let cid = payload["call_id"] as? String, !cid.isEmpty {
+                        r.openCalls.remove(cid)
+                    } else {
+                        r.anonymousOpenCall = false
+                    }
+                default:
+                    break
                 }
             }
         }
-
-        if mtimeAge > 900 {
-            isRunning = false
-        }
-
-        return RolloutTailStatus(
-            isRunning: isRunning,
-            isWaitingUserInput: isWaitingInput,
-            lastAgentMessage: lastMessage,
-            mtime: mtime,
-            mtimeAge: mtimeAge
-        )
+        return r
     }
 
     private func makeCodexDeepLink(threadId: String, hostId: String, isCloud: Bool) -> String {

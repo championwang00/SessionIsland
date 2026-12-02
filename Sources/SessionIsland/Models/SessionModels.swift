@@ -157,6 +157,10 @@ struct SessionItem: Identifiable, Equatable, Codable {
     let deepLinkURL: String?
     let filterPageURL: String?
     let fallbackWebURL: String?
+    /// 判定依据（哪个真相源、哪个字段触发了该 phase），供 `--dump-sessions --explain` / `--selftest` 使用
+    var explain: String? = nil
+    /// 纯 CLI 会话的宿主进程 pid（P1-4 沿 ppid 链找终端/IDE 激活）
+    var hostPid: Int32? = nil
 
     var id: String { key }
 

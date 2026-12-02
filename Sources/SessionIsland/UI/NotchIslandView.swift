@@ -529,7 +529,7 @@ struct ExpandedIslandContentView: View {
 
             Spacer()
 
-            if monitor.unreadCount > 0 && monitor.statusFilter != .recent {
+            if monitor.locallyAcknowledgeableCount > 0 && monitor.statusFilter != .recent {
                 Button("全部标为已看") {
                     monitor.acknowledgeAllUnread()
                 }

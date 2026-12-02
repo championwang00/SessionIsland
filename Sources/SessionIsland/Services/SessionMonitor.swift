@@ -516,8 +516,7 @@ final class SessionMonitor: ObservableObject {
             return
         }
         // 仅无原生已读回执的客户端在 .completedUnread 时写入本地已读，绝不压制原生客户端或 waitingInput
-        let isClaudeDesktopSession = (item.provider == .claude && item.rawId.hasPrefix("local_"))
-        if item.phase == .completedUnread && ((item.provider == .claude && !isClaudeDesktopSession) || item.provider == .deepseek) {
+        if Self.supportsLocalAcknowledge(item) {
             ViewReceiptStore.shared.markCardClicked(for: item)
         }
         SessionNavigator.shared.openSession(item)
@@ -552,18 +551,30 @@ final class SessionMonitor: ObservableObject {
         openSession(target)
     }
 
+    /// A7：本地回执只对「无原生已读状态」的端生效（DeepSeek；Claude 纯 CLI 不造未读故不涉及）
+    nonisolated static func supportsLocalAcknowledge(_ item: SessionItem) -> Bool {
+        item.provider == .deepseek && item.phase == .completedUnread
+    }
+
+    /// 「全部标为已看」可作用的条目数；为 0 时隐藏按钮
+    var locallyAcknowledgeableCount: Int {
+        items.filter { Self.supportsLocalAcknowledge($0) }.count
+    }
+
     func acknowledge(_ item: SessionItem) {
-        let ts = max(Date().timeIntervalSince1970, item.updatedAt.timeIntervalSince1970)
-        ViewReceiptStore.shared.markAcknowledged(key: item.key, at: ts)
         if activeUpdateBanner?.item.key == item.key {
             activeUpdateBanner = nil
         }
+        guard Self.supportsLocalAcknowledge(item) else { return }
+        let ts = max(Date().timeIntervalSince1970, item.updatedAt.timeIntervalSince1970)
+        ViewReceiptStore.shared.markAcknowledged(key: item.key, at: ts)
         refreshNow()
     }
 
     func acknowledgeAllUnread() {
-        let unread = items.filter { $0.phase == .completedUnread }
-        ViewReceiptStore.shared.markAllAcknowledged(items: unread)
+        let targets = items.filter { Self.supportsLocalAcknowledge($0) }
+        guard !targets.isEmpty else { return }
+        ViewReceiptStore.shared.markAllAcknowledged(items: targets)
         activeUpdateBanner = nil
         refreshNow()
     }

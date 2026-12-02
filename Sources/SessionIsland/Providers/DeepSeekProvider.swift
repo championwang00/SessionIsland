@@ -28,7 +28,6 @@ struct DeepSeekProvider {
             return nil
         }
 
-        let now = Date().timeIntervalSince1970
         let receiptStore = ViewReceiptStore.shared
         let isClientFrontmost = (frontmostBundleId == SessionProviderKind.deepseek.bundleIdentifier)
 
@@ -60,7 +59,6 @@ struct DeepSeekProvider {
             let turnVal = (rows["turnBoundary"] as? [String: Any])?["val"] as? [String: Any]
             let openTurnSeq = turnVal?["openTurnStartSeq"]
             let hasOpenTurn = openTurnSeq != nil && !(openTurnSeq is NSNull)
-            let lastStepKind = (turnVal?["lastStepBoundary"] as? [String: Any])?["kind"] as? String
             let planVal = (rows["plan"] as? [String: Any])?["val"] as? [String: Any]
             let planRunning = planVal?["running"]
             let planWanted = planVal?["wanted"]
@@ -71,7 +69,8 @@ struct DeepSeekProvider {
             let isWaitingInput = !activeQuestions.isEmpty || isPlanWanted
 
             let isLocked = lockMap[sessionId] ?? false
-            let rawRunning = hasOpenTurn || (lastStepKind == "start") || isPlanRunning
+            // 运行 / 待处理只看 turnBoundary.openTurnStartSeq、plan.running/wanted、userQuestions.active
+            let rawRunning = hasOpenTurn || isPlanRunning
 
             let timeVal = (rows["timeContext"] as? [String: Any])?["val"] as? [String: Any]
             let lastMsgMs = (timeVal?["lastMessageTime"] as? Double)
@@ -80,15 +79,12 @@ struct DeepSeekProvider {
 
             let lastMsgSec = lastMsgMs > 100_000_000_000 ? lastMsgMs / 1000.0 : lastMsgMs
             let lastPromptSec = lastPromptMs > 100_000_000_000 ? lastPromptMs / 1000.0 : lastPromptMs
-            let age = now - lastMsgSec
 
             let key = "deepseek:\(sessionId)"
-            if isClientFrontmost && isLocked && !isWaitingInput && !rawRunning {
-                receiptStore.markAcknowledged(key: key, at: lastMsgSec)
-            }
-
+            // A4：DeepSeek 无原生已读 → 唯一例外是「用户点击卡片」本地回执（ViewReceiptStore.markCardClicked）。
+            // 已删除「前台 + 持锁即已读」与 age<=7200 时间窗；首次见到的会话以其当时的最后消息为基线（不把历史全部当未读）。
             let localAck = receiptStore.localAckTime(for: key)
-            let baseline = receiptStore.registerBaselineIfNeeded(key: key, updatedAt: lastMsgSec, autoAckIfOlderThan: 7200)
+            let baseline = receiptStore.registerBaselineIfNeeded(key: key, updatedAt: lastMsgSec, autoAckIfOlderThan: 0)
             let effectiveAck = max(localAck, baseline)
 
             let effectiveRunning: Bool
@@ -102,7 +98,6 @@ struct DeepSeekProvider {
                 effectiveRunning = false
             }
 
-            let withinLookback = age <= preferences.lookbackSeconds
             let hasNewResponse = lastMsgSec > lastPromptSec + 1.0
 
             let phase: SessionPhase
@@ -110,7 +105,8 @@ struct DeepSeekProvider {
                 phase = .waitingInput
             } else if effectiveRunning {
                 phase = .running
-            } else if withinLookback && age <= 7200 && hasNewResponse && lastMsgSec > effectiveAck + 2.0 && !(isClientFrontmost && isLocked) {
+            } else if hasNewResponse && lastMsgSec > effectiveAck + 2.0 {
+                // 「点击回执」语义：自上次点击卡片（或首次见到）以来有新回复
                 phase = .completedUnread
             } else if includeIdleHistory {
                 phase = .idleRead

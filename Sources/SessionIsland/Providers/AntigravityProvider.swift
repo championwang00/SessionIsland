@@ -142,11 +142,9 @@ struct AntigravityProvider {
             // 3. 双重检测「待授权 / 待处理」
             let isWaitingPermission = waitingPermissionIds.contains(cid)
                 || activeSubs.contains(where: { waitingPermissionIds.contains($0) })
-            let shouldCheckTranscript = effectiveRunning || isUnreadInApp || !activeSubs.isEmpty
-            let hasTranscriptWaiting = shouldCheckTranscript && (
-                hasPendingInteractionInTranscript(conversationId: cid, isUnreadInApp: isUnreadInApp)
-                || activeSubs.contains(where: { hasPendingInteractionInTranscript(conversationId: $0, isUnreadInApp: isUnreadInApp) })
-            )
+            // A8：不再要求 isUnreadInApp —— 用户看过但尚未回答的提问 / 计划审批仍是「待处理」，直到回答为止
+            let hasTranscriptWaiting = hasPendingInteractionInTranscript(conversationId: cid, lastUserInputSec: lastUserInputSec)
+                || activeSubs.contains(where: { hasPendingInteractionInTranscript(conversationId: $0, lastUserInputSec: 0) })
             let isWaitingInApp = isWaitingPermission || hasTranscriptWaiting
 
             // 全局铁律：.waitingInput 必须放在 .running 之前！
@@ -368,83 +366,94 @@ struct AntigravityProvider {
         return val as? String
     }
 
-    /// 检测会话或子代理末尾是否处于 ask_question / RequestFeedback 待用户处理状态（读取尾部 16_384 字节并丢弃截断首行）
-    private func hasPendingInteractionInTranscript(conversationId: String, isUnreadInApp: Bool) -> Bool {
+    private static let transcriptCacheLock = NSLock()
+    private static var transcriptCache: [String: (stat: FileLockProbe.StatInfo, pending: Bool)] = [:]
+
+    /// A8：以 transcript 末尾为准——最后一次「有意义」的步骤是 ask_question / RequestFeedback 的 PLANNER_RESPONSE，
+    /// 且其后没有 USER_INPUT、也没有新的 PLANNER_RESPONSE（模型继续推进 = 已回答）。
+    /// metadata 只认最新一份，且必须晚于最后一次用户输入。
+    private func hasPendingInteractionInTranscript(conversationId: String, lastUserInputSec: TimeInterval) -> Bool {
         let cidBrainDir = (brainDir as NSString).appendingPathComponent(conversationId)
         let transcriptPath = ((cidBrainDir as NSString)
             .appendingPathComponent(".system_generated/logs") as NSString)
             .appendingPathComponent("transcript.jsonl")
 
-        if let handle = FileHandle(forReadingAtPath: transcriptPath) {
-            defer { try? handle.close() }
-            let maxBytes = 16_384
-            if let fileSize = try? handle.seekToEnd() {
-                let wasTruncated = fileSize > UInt64(maxBytes)
-                let offset = wasTruncated ? fileSize - UInt64(maxBytes) : 0
-                if (try? handle.seek(toOffset: offset)) != nil {
-                    let data = handle.readDataToEndOfFile()
-                    let text = String(decoding: data, as: UTF8.self)
-                    var body = text[...]
-                    if wasTruncated, let firstNl = body.firstIndex(of: "\n") {
-                        body = body[body.index(after: firstNl)...]
-                    } else if wasTruncated {
-                        body = body[body.endIndex...]
-                    }
-
-                    var pendingInTranscript = false
-                    for line in body.split(separator: "\n", omittingEmptySubsequences: true) {
-                        guard let lineData = line.data(using: .utf8),
-                              let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
-                            continue
-                        }
-                        let source = obj["source"] as? String ?? ""
-                        let type = obj["type"] as? String ?? ""
-                        let role = obj["role"] as? String ?? ""
-                        if source == "USER_EXPLICIT" || type == "USER_INPUT" || role == "user" {
-                            pendingInTranscript = false
-                            continue
-                        }
-                        if let toolCalls = obj["tool_calls"] as? [[String: Any]] {
-                            var triggered = false
-                            for call in toolCalls {
-                                let name = call["name"] as? String ?? ""
-                                if name == "ask_question" {
-                                    triggered = true
-                                    break
-                                }
-                                if let args = call["args"] as? [String: Any],
-                                   let metaStr = args["ArtifactMetadata"] as? String,
-                                   (metaStr.contains("\"RequestFeedback\":true") || metaStr.contains("\"RequestFeedback\": true")) {
-                                    triggered = true
-                                    break
-                                }
-                            }
-                            if triggered {
-                                pendingInTranscript = true
-                            }
-                        }
-                    }
-                    if pendingInTranscript {
-                        return true
-                    }
-                }
+        if let st = FileLockProbe.statInfo(transcriptPath) {
+            Self.transcriptCacheLock.lock()
+            let hit = Self.transcriptCache[transcriptPath]
+            Self.transcriptCacheLock.unlock()
+            let pending: Bool
+            if let hit, hit.stat == st {
+                pending = hit.pending
+            } else {
+                pending = parseTranscriptPending(path: transcriptPath)
+                Self.transcriptCacheLock.lock()
+                if Self.transcriptCache.count > 800 { Self.transcriptCache.removeAll(keepingCapacity: true) }
+                Self.transcriptCache[transcriptPath] = (st, pending)
+                Self.transcriptCacheLock.unlock()
             }
+            if pending { return true }
         }
 
-        if isUnreadInApp, let files = try? FileManager.default.contentsOfDirectory(atPath: cidBrainDir) {
-            for fn in files where fn.hasSuffix(".metadata.json") {
-                let metaPath = (cidBrainDir as NSString).appendingPathComponent(fn)
-                if let content = try? String(contentsOfFile: metaPath, encoding: .utf8),
-                   content.contains("\"requestFeedback\": true")
-                    || content.contains("\"requestFeedback\":true")
-                    || content.contains("\"RequestFeedback\": true")
-                    || content.contains("\"RequestFeedback\":true") {
-                    return true
-                }
+        // 最新一份 *.metadata.json 声明 RequestFeedback 且晚于最后一次用户输入
+        guard let files = try? FileManager.default.contentsOfDirectory(atPath: cidBrainDir) else { return false }
+        var newest: (path: String, stat: FileLockProbe.StatInfo)?
+        for fn in files where fn.hasSuffix(".metadata.json") {
+            let metaPath = (cidBrainDir as NSString).appendingPathComponent(fn)
+            guard let st = FileLockProbe.statInfo(metaPath) else { continue }
+            if newest == nil || st.mtimeNs > newest!.stat.mtimeNs {
+                newest = (metaPath, st)
             }
         }
+        guard let newest, newest.stat.mtime.timeIntervalSince1970 > lastUserInputSec,
+              let content = try? String(contentsOfFile: newest.path, encoding: .utf8) else {
+            return false
+        }
+        return content.range(of: #""[Rr]equestFeedback"\s*:\s*true"#, options: .regularExpression) != nil
+    }
 
-        return false
+    private func parseTranscriptPending(path: String) -> Bool {
+        guard let text = FileLockProbe.readTail(path: path, maxBytes: 16_384) else { return false }
+        enum Pending { case none, ask, feedback }
+        var pending = Pending.none
+        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard let lineData = line.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
+                continue
+            }
+            let source = obj["source"] as? String ?? ""
+            let type = obj["type"] as? String ?? ""
+            let role = obj["role"] as? String ?? ""
+            if source == "USER_EXPLICIT" || type == "USER_INPUT" || role == "user" {
+                pending = .none
+                continue
+            }
+            guard type == "PLANNER_RESPONSE" || obj["tool_calls"] != nil else { continue }
+            let calls = (obj["tool_calls"] as? [[String: Any]]) ?? []
+            var triggered = Pending.none
+            for call in calls {
+                let name = call["name"] as? String ?? ""
+                if name == "ask_question" {
+                    triggered = .ask
+                    break
+                }
+                if let args = call["args"] as? [String: Any],
+                   let metaStr = args["ArtifactMetadata"] as? String,
+                   metaStr.range(of: #""RequestFeedback"\s*:\s*true"#, options: .regularExpression) != nil {
+                    triggered = .feedback
+                }
+            }
+            if triggered != .none {
+                pending = triggered
+            } else if pending == .ask {
+                // ask_question 阻塞执行：之后出现任何模型回合 = 已得到回答
+                pending = .none
+            } else if pending == .feedback && !calls.isEmpty {
+                // 计划审批后模型继续调用工具 = 未在等待；仅文字收尾（「请审阅」）不清除
+                pending = .none
+            }
+        }
+        return pending != .none
     }
 
     private struct AnnotationInfo {
