@@ -10,6 +10,9 @@ LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchS
 
 cd "$PROJECT_DIR"
 
+echo "0. Running unit tests (CI gate)..."
+swift test
+
 echo "1. Compiling Release binary..."
 swift build -c release
 
@@ -95,7 +98,10 @@ cp -f "$STAGE_APP/Contents/Info.plist" "$INSTALL_APP/Contents/Info.plist"
 rm -rf "$STAGE_ROOT"
 
 codesign --force --options runtime --sign "$SIGN_IDENTITY" "$INSTALL_APP"
-codesign --verify --verbose=2 "$INSTALL_APP"
+codesign --verify --strict --verbose=2 "$INSTALL_APP"
+
+echo "5.5. Running five-provider --selftest gate..."
+"$INSTALL_APP/Contents/MacOS/$APP_NAME" --selftest
 
 echo "6. Refreshing unique LaunchServices registration..."
 "$LSREGISTER" -f "$INSTALL_APP" >/dev/null 2>&1 || true

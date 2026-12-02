@@ -4,15 +4,17 @@ import Foundation
 
 struct GrokBotProvider {
     private let persistenceDir: String
+    private let enableLiveAX: Bool
 
     private static let liveCacheLock = NSLock()
     private static var cachedLiveSidebarMap: [String: LiveSidebarEntry] = [:]
     private static var cachedLiveSidebarAt: TimeInterval = 0
     private static let liveSidebarCacheTTL: TimeInterval = 4.5
 
-    init(homeDirectory: String = NSHomeDirectory()) {
+    init(homeDirectory: String = NSHomeDirectory(), enableLiveAX: Bool = true) {
         self.persistenceDir = (homeDirectory as NSString)
             .appendingPathComponent("Library/Application Support/Grok Bot/sand-client-persistence")
+        self.enableLiveAX = enableLiveAX
     }
 
     var watchPaths: [String] {
@@ -41,7 +43,7 @@ struct GrokBotProvider {
 
     func collect(frontmostBundleId: String?, preferences: AppPreferences, includeIdleHistory: Bool) -> [SessionItem]? {
         let fm = FileManager.default
-        let liveSidebarMap = scanLiveSidebarStates()
+        let liveSidebarMap = enableLiveAX ? scanLiveSidebarStates() : [:]
 
         if !fm.fileExists(atPath: persistenceDir) {
             return buildFallbackLiveOnlyItems(from: liveSidebarMap, matchedKeys: [], isClientFrontmost: frontmostBundleId == SessionProviderKind.grokBot.bundleIdentifier)
@@ -267,7 +269,8 @@ struct GrokBotProvider {
                     isMarkedUnread: false,
                     deepLinkURL: "grokbot://app/v1/agent?id=\(id)",
                     filterPageURL: "grokbot://app/v1/sidebar?tab=overview",
-                    fallbackWebURL: nil
+                    fallbackWebURL: nil,
+                    explain: "roster+replica phase=\(phase.rawValue) awaiting=\(hasAwaiting) live=\(liveEntry != nil)"
                 )
             )
         }

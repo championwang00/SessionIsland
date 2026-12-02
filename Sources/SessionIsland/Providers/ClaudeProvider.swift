@@ -15,13 +15,19 @@ struct ClaudeProvider {
     private let registryDir: String
     private let configPath: String
     private let claudeEventsDir: String
+    private let enableLiveAX: Bool
+    private let assumeDesktopAppAliveForTesting: Bool?
 
     private static let liveCacheLock = NSLock()
     private static var cachedLiveSnapshot = LiveClaudeSnapshot()
     private static var cachedLiveAt: TimeInterval = 0
     private static let liveCacheTTL: TimeInterval = 3.0
 
-    init(homeDirectory: String = NSHomeDirectory()) {
+    init(
+        homeDirectory: String = NSHomeDirectory(),
+        enableLiveAX: Bool = true,
+        assumeDesktopAppAliveForTesting: Bool? = nil
+    ) {
         self.home = homeDirectory
         self.projectsDir = (homeDirectory as NSString).appendingPathComponent(".claude/projects")
         self.registryDir = (homeDirectory as NSString).appendingPathComponent(".claude/sessions")
@@ -29,6 +35,8 @@ struct ClaudeProvider {
         self.coworkSessionsDir = (homeDirectory as NSString).appendingPathComponent("Library/Application Support/Claude/local-agent-mode-sessions")
         self.configPath = (homeDirectory as NSString).appendingPathComponent("Library/Application Support/Claude/config.json")
         self.claudeEventsDir = (homeDirectory as NSString).appendingPathComponent("Library/Application Support/SessionIsland/claude-events")
+        self.enableLiveAX = enableLiveAX
+        self.assumeDesktopAppAliveForTesting = assumeDesktopAppAliveForTesting
     }
 
     var watchPaths: [String] {
@@ -381,9 +389,9 @@ struct ClaudeProvider {
         guard hasSessionsDir || hasProjectsDir || hasRegistryDir else { return [] }
 
         let isClientFrontmost = (frontmostBundleId == SessionProviderKind.claude.bundleIdentifier)
-        let claudeAppAlive = !NSRunningApplication.runningApplications(withBundleIdentifier: SessionProviderKind.claude.bundleIdentifier)
+        let claudeAppAlive = assumeDesktopAppAliveForTesting ?? !NSRunningApplication.runningApplications(withBundleIdentifier: SessionProviderKind.claude.bundleIdentifier)
             .filter { !$0.isTerminated }.isEmpty
-        let liveSnapshot = claudeAppAlive ? scanLiveClaudeWindow() : LiveClaudeSnapshot()
+        let liveSnapshot = (enableLiveAX && claudeAppAlive) ? scanLiveClaudeWindow() : LiveClaudeSnapshot()
 
         // 1. 注册表索引（同一会话多个存活进程取最近更新）
         let registry = loadRegistry()

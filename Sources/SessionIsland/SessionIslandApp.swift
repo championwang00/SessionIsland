@@ -1,9 +1,9 @@
 import AppKit
 import Foundation
 
-@main
-struct SessionIslandMain {
-    static func main() {
+public enum SessionIslandEntry {
+    @MainActor
+    public static func run() {
         let args = CommandLine.arguments
         if DiagnosticsCLI.handle(args) {
             return
@@ -12,6 +12,10 @@ struct SessionIslandMain {
             let items = args.contains("--dump-recent")
                 ? SessionMonitor.dumpRecentSessionsSync()
                 : SessionMonitor.dumpSessionsSync()
+            if args.contains("--explain") {
+                printExplainTable(items)
+                return
+            }
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             encoder.dateEncodingStrategy = .iso8601
@@ -29,6 +33,16 @@ struct SessionIslandMain {
         app.delegate = delegate
         app.setActivationPolicy(.accessory)
         app.run()
+    }
+
+    private static func printExplainTable(_ items: [SessionItem]) {
+        print("SessionIsland --dump-sessions --explain (\(items.count) items)")
+        for it in items {
+            let p = it.provider.rawValue.padding(toLength: 11, withPad: " ", startingAt: 0)
+            let ph = it.phase.rawValue.padding(toLength: 15, withPad: " ", startingAt: 0)
+            let exp = it.explain ?? "<none>"
+            print("[\(p)] \(ph) \(it.rawId) | \(it.title.prefix(36)) | explain: \(exp)")
+        }
     }
 }
 

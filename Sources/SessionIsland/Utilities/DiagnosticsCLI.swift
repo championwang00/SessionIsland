@@ -1,6 +1,12 @@
+import AppKit
 import Foundation
 
-/// 隐藏诊断命令（只读）：用于批次验证与 P2-4 自检扩展
+/// 诊断与门禁 CLI（只读）：
+/// - `--probe-locks`：验证 libproc 零抢锁探测
+/// - `--selftest-dates`：验证手写时间戳解析
+/// - `--calibrate-claude`：P1-5 输出 Claude 三源原始字段与推断 phase
+/// - `--jump-stats`：P2-4 汇总 metrics/jumps.jsonl 跳转命中率
+/// - `--selftest`：P2-4 五端一致性自检（不一致即非 0 退出）
 enum DiagnosticsCLI {
     /// 返回 true 表示已处理该命令（进程应直接退出）
     static func handle(_ args: [String]) -> Bool {
@@ -14,6 +20,13 @@ enum DiagnosticsCLI {
         if args.contains("--calibrate-claude") {
             print(ClaudeProvider().calibrateReport())
             return true
+        }
+        if args.contains("--jump-stats") {
+            printJumpStats()
+            return true
+        }
+        if args.contains("--selftest") {
+            exit(runFiveProviderSelftest() ? 0 : 1)
         }
         return false
     }
@@ -58,5 +71,188 @@ enum DiagnosticsCLI {
             print("\(pass ? "PASS" : "FAIL") \(s) -> \(got) (expected \(expected))")
         }
         return ok
+    }
+
+    // MARK: - --jump-stats
+
+    private static func printJumpStats() {
+        let url = JumpMetricsLogger.fileURL
+        print("=== SessionIsland --jump-stats ===")
+        print("log: \(url.path)")
+        guard let content = try? String(contentsOf: url, encoding: .utf8), !content.isEmpty else {
+            print("(no jump records yet)")
+            return
+        }
+        let decoder = JSONDecoder()
+        var records: [JumpMetricsLogger.Record] = []
+        for line in content.split(separator: "\n", omittingEmptySubsequences: true) {
+            if let data = line.data(using: .utf8),
+               let rec = try? decoder.decode(JumpMetricsLogger.Record.self, from: data) {
+                records.append(rec)
+            }
+        }
+        if records.isEmpty {
+            print("(no valid jump records)")
+            return
+        }
+        let grouped = Dictionary(grouping: records, by: { $0.provider })
+        for provider in grouped.keys.sorted() {
+            let list = grouped[provider] ?? []
+            let total = list.count
+            let okCount = list.filter { $0.success }.count
+            let verifiedCount = list.filter { $0.verified }.count
+            let avgMs = list.map { $0.durationMs }.reduce(0, +) / max(1, total)
+            let rate = String(format: "%.1f%%", Double(okCount) * 100.0 / Double(total))
+            let vRate = String(format: "%.1f%%", Double(verifiedCount) * 100.0 / Double(total))
+            var extra = ""
+            if provider == SessionProviderKind.antigravity.rawValue {
+                let noPicker = list.filter { !$0.stage.hasPrefix("picker_") }.count
+                extra = String(format: " | noPicker=%.1f%%", Double(noPicker) * 100.0 / Double(total))
+            }
+            print("  \(provider.padding(toLength: 12, withPad: " ", startingAt: 0)) total=\(total) success=\(okCount)(\(rate)) verified=\(verifiedCount)(\(vRate)) avgMs=\(avgMs)\(extra)")
+        }
+    }
+
+    // MARK: - --selftest（五端一致性自检）
+
+    private static func runFiveProviderSelftest() -> Bool {
+        print("=== SessionIsland --selftest (5 providers) ===")
+        let items = SessionMonitor.dumpSessionsSync()
+        let byProvider = Dictionary(grouping: items, by: { $0.provider })
+        var mismatches: [String] = []
+        let home = NSHomeDirectory()
+
+        // 1. Claude：对照 ~/.claude/sessions 存活注册表
+        let claudeProvider = ClaudeProvider(homeDirectory: home)
+        let reg = claudeProvider.loadRegistry()
+        let claudeIsland = Dictionary(uniqueKeysWithValues: (byProvider[.claude] ?? []).map { ($0.rawId, $0) })
+        var regKeys = Set<String>()
+        for entry in reg {
+            let k = entry.hostSessionId ?? entry.sessionId
+            regKeys.insert(k)
+            let got = claudeIsland[k]?.phase
+            if entry.status == "busy" && got != .running && got != .waitingInput {
+                mismatches.append("claude \(k): registry=busy but island=\(got?.rawValue ?? "none")")
+            } else if entry.status == "waiting" && got != .waitingInput {
+                mismatches.append("claude \(k): registry=waiting but island=\(got?.rawValue ?? "none")")
+            } else if entry.status == "idle" && got == .running {
+                mismatches.append("claude \(k): registry=idle but island=running")
+            }
+        }
+        for it in (byProvider[.claude] ?? []) {
+            if it.title.contains("[Request interrupted by user]") {
+                mismatches.append("claude \(it.rawId): interrupted text leaked into title")
+            }
+        }
+        print("  [claude     ] registry=\(reg.count) islandActionable=\((byProvider[.claude] ?? []).count)")
+
+        // 2. Antigravity：对照 conversation_summaries.db + annotations
+        let agyDb = (home as NSString).appendingPathComponent(".gemini/antigravity/conversation_summaries.db")
+        let agyAnnDir = (home as NSString).appendingPathComponent(".gemini/antigravity/annotations")
+        let agyIsland = Dictionary(uniqueKeysWithValues: (byProvider[.antigravity] ?? []).map { ($0.rawId, $0) })
+        var agyChecked = 0
+        if FileManager.default.fileExists(atPath: agyDb),
+           let rows = SQLiteReader.queryOptional(
+               path: agyDb,
+               sql: """
+               SELECT conversation_id, status, not_fully_idle, last_modified_time
+               FROM conversation_summaries
+               WHERE killed = 0 AND nesting_depth = 0
+               ORDER BY last_modified_time DESC LIMIT 100;
+               """
+           ) {
+            for row in rows {
+                guard let cid = row["conversation_id"]?.stringValue, !cid.isEmpty else { continue }
+                let annPath = (agyAnnDir as NSString).appendingPathComponent("\(cid).pbtxt")
+                let annContent = (try? String(contentsOfFile: annPath, encoding: .utf8)) ?? ""
+                if annContent.contains("archived:true") || annContent.contains("archived: true") { continue }
+                agyChecked += 1
+                let st = row["status"]?.stringValue ?? ""
+                let nfi = row["not_fully_idle"]?.boolValue ?? false
+                let running = (st == "CASCADE_RUN_STATUS_RUNNING" || st == "CASCADE_RUN_STATUS_BUSY" || st == "CASCADE_RUN_STATUS_CANCELING" || nfi)
+                let got = agyIsland[cid]?.phase
+                if running && got != .running && got != .waitingInput {
+                    mismatches.append("antigravity \(cid): db running(\(st)/nfi=\(nfi)) but island=\(got?.rawValue ?? "none")")
+                }
+            }
+        }
+        print("  [antigravity] dbChecked=\(agyChecked) islandActionable=\((byProvider[.antigravity] ?? []).count)")
+
+        // 3. Codex/GPT：对照 active_chat_turns（当宿主存活时）
+        let codexDb = (home as NSString).appendingPathComponent(".codex/sqlite/codex.db")
+        let codexHostAlive = !NSRunningApplication.runningApplications(withBundleIdentifier: SessionProviderKind.gpt.bundleIdentifier)
+            .filter({ !$0.isTerminated }).isEmpty
+            || !ProcessFDScanner.pids(named: ["codex", "codex-cli"]).isEmpty
+        let codexIsland = Dictionary(uniqueKeysWithValues: (byProvider[.gpt] ?? []).map { ($0.rawId, $0) })
+        var activeTurnsCount = 0
+        if codexHostAlive, FileManager.default.fileExists(atPath: codexDb),
+           let rows = SQLiteReader.queryOptional(path: codexDb, sql: "SELECT thread_id FROM active_chat_turns;") {
+            for row in rows {
+                guard let tid = row["thread_id"]?.stringValue, !tid.isEmpty else { continue }
+                activeTurnsCount += 1
+                let got = codexIsland[tid]?.phase
+                if got != .running && got != .waitingInput {
+                    mismatches.append("gpt \(tid): active_chat_turns present (host alive) but island=\(got?.rawValue ?? "none")")
+                }
+            }
+        }
+        print("  [gpt        ] hostAlive=\(codexHostAlive) activeTurns=\(activeTurnsCount) islandActionable=\((byProvider[.gpt] ?? []).count)")
+
+        // 4. Grok Bot：检查基础采集可用且无崩溃
+        let grokCount = (byProvider[.grokBot] ?? []).count
+        print("  [grokBot    ] islandActionable=\(grokCount)")
+
+        // 5. DeepSeek：对照 session_projcache 中未归档的 openTurn / activeQuestions / plan
+        let dshDir = (home as NSString).appendingPathComponent(".dsh")
+        let wsPath = (dshDir as NSString).appendingPathComponent("storages/workspace.json")
+        let projDir = (dshDir as NSString).appendingPathComponent("storages/session_projcache/sessions")
+        var archivedDs = Set<String>()
+        if let d = try? Data(contentsOf: URL(fileURLWithPath: wsPath)),
+           let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+           let g = j["global"] as? [String: Any],
+           let arr = g["archivedSessionIds"] as? [String] {
+            archivedDs = Set(arr)
+        }
+        let dsIsland = Dictionary(uniqueKeysWithValues: (byProvider[.deepseek] ?? []).map { ($0.rawId, $0) })
+        var dsChecked = 0
+        if let files = try? FileManager.default.contentsOfDirectory(atPath: projDir) {
+            for fn in files where fn.hasSuffix(".json") {
+                let sid = String(fn.dropLast(5))
+                if archivedDs.contains(sid) { continue }
+                let full = (projDir as NSString).appendingPathComponent(fn)
+                guard let d = try? Data(contentsOf: URL(fileURLWithPath: full)),
+                      let root = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                      let rec = root["record"] as? [String: Any],
+                      let rows = rec["rows"] as? [String: Any] else { continue }
+                if (((rows["sessionListMetadata"] as? [String: Any])?["val"] as? [String: Any])?["blank"] as? Bool) == true {
+                    continue
+                }
+                dsChecked += 1
+                let turnVal = (rows["turnBoundary"] as? [String: Any])?["val"] as? [String: Any]
+                let openTurn = turnVal?["openTurnStartSeq"] != nil && !(turnVal?["openTurnStartSeq"] is NSNull)
+                let planVal = (rows["plan"] as? [String: Any])?["val"] as? [String: Any]
+                let planRun = planVal?["running"] != nil && !(planVal?["running"] is NSNull)
+                let planWant = planVal?["wanted"] != nil && !(planVal?["wanted"] is NSNull)
+                let qs = ((((rows["userQuestions"] as? [String: Any])?["val"] as? [String: Any])?["questions"] as? [String: Any])?["active"] as? [Any]) ?? []
+                let got = dsIsland[sid]?.phase
+                if (!qs.isEmpty || planWant) && got != .waitingInput {
+                    mismatches.append("deepseek \(sid): waiting in projcache but island=\(got?.rawValue ?? "none")")
+                } else if (openTurn || planRun) && got != .running && got != .waitingInput {
+                    mismatches.append("deepseek \(sid): running in projcache but island=\(got?.rawValue ?? "none")")
+                }
+            }
+        }
+        print("  [deepseek   ] checked=\(dsChecked) islandActionable=\((byProvider[.deepseek] ?? []).count)")
+
+        if mismatches.isEmpty {
+            print("SELFTEST PASS (0 mismatches)")
+            return true
+        } else {
+            print("SELFTEST FAIL (\(mismatches.count) mismatches):")
+            for m in mismatches {
+                print("  - \(m)")
+            }
+            return false
+        }
     }
 }

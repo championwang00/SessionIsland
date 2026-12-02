@@ -6,12 +6,14 @@ struct CodexGPTProvider {
     private let stateDBPath: String
     private let codexDBPath: String
     private let globalStateDBPath: String
+    private let assumeHostAliveForTesting: Bool?
 
-    init(homeDirectory: String = NSHomeDirectory()) {
+    init(homeDirectory: String = NSHomeDirectory(), assumeHostAliveForTesting: Bool? = nil) {
         self.codexDir = (homeDirectory as NSString).appendingPathComponent(".codex")
         self.stateDBPath = (codexDir as NSString).appendingPathComponent("state_5.sqlite")
         self.codexDBPath = (codexDir as NSString).appendingPathComponent("sqlite/codex.db")
         self.globalStateDBPath = (codexDir as NSString).appendingPathComponent(".codex-global-state.sqlite")
+        self.assumeHostAliveForTesting = assumeHostAliveForTesting
     }
 
     var watchPaths: [String] {
@@ -142,6 +144,18 @@ struct CodexGPTProvider {
             let filterLink = (autoInfo != nil) ? "codex://automations" : (isCloud ? "https://chatgpt.com/codex" : "codex://launch")
             let lastUsedSec = max(updatedSec, activitySec)
 
+            var codexReasons: [String] = []
+            if rolloutStatus.isWaitingUserInput { codexReasons.append("rollout waiting") }
+            if pendingSuggestionIds.contains(t.id) { codexReasons.append("pending suggestion") }
+            if activeTurn { codexReasons.append("active_chat_turns") }
+            if cloudRunning { codexReasons.append("chatgpt_async_status!=0") }
+            if autoRunning { codexReasons.append("automation running") }
+            if rolloutStatus.isRunning { codexReasons.append("rollout open turn") }
+            if isElectronUnread { codexReasons.append("electron-thread-read-state-v1") }
+            if legacyUnread { codexReasons.append("thread_read_receipts") }
+            if inboxInfo != nil { codexReasons.append("unread inbox") }
+            if autoInfo?.isUnread == true { codexReasons.append("automation unread") }
+
             mergedByKey[key] = SessionItem(
                 key: key,
                 rawId: t.id,
@@ -162,7 +176,8 @@ struct CodexGPTProvider {
                 isMarkedUnread: isElectronUnread,
                 deepLinkURL: deepLink,
                 filterPageURL: filterLink,
-                fallbackWebURL: isCloud ? "https://chatgpt.com/c/\(t.id)" : nil
+                fallbackWebURL: isCloud ? "https://chatgpt.com/c/\(t.id)" : nil,
+                explain: codexReasons.isEmpty ? "idle" : codexReasons.joined(separator: "; ")
             )
         }
 
@@ -542,6 +557,7 @@ struct CodexGPTProvider {
 
     /// 宿主存活：ChatGPT.app（Codex 桌面）或 codex CLI 进程
     private func isCodexHostAlive() -> Bool {
+        if let override = assumeHostAliveForTesting { return override }
         if !NSRunningApplication.runningApplications(withBundleIdentifier: SessionProviderKind.gpt.bundleIdentifier)
             .filter({ !$0.isTerminated }).isEmpty {
             return true

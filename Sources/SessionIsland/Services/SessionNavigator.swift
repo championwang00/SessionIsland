@@ -48,6 +48,8 @@ enum JumpMetricsLogger {
             verified: verified,
             success: success
         )
+        Obs.jumpSignpost.emitEvent("jumpResult", "\(provider.rawValue) stage=\(stage) ms=\(durationMs) ok=\(success) verified=\(verified)")
+        Obs.jumpLog.info("jump provider=\(provider.rawValue, privacy: .public) stage=\(stage, privacy: .public) ms=\(durationMs) ok=\(success) verified=\(verified)")
         queue.async {
             let url = fileURL
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)

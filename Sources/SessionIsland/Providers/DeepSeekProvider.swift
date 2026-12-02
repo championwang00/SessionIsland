@@ -139,6 +139,13 @@ struct DeepSeekProvider {
 
             let lastUsedSec = max(lastMsgSec, lastPromptSec)
 
+            var dsReasons: [String] = []
+            if !activeQuestions.isEmpty { dsReasons.append("userQuestions.active=\(activeQuestions.count)") }
+            if isPlanWanted { dsReasons.append("plan.wanted") }
+            if hasOpenTurn { dsReasons.append("turnBoundary.openTurnStartSeq") }
+            if isPlanRunning { dsReasons.append("plan.running") }
+            if phase == .completedUnread { dsReasons.append("click-receipt unread") }
+
             results.append(
                 SessionItem(
                     key: key,
@@ -160,7 +167,8 @@ struct DeepSeekProvider {
                     isMarkedUnread: false,
                     deepLinkURL: "dsh://open",
                     filterPageURL: "dsh://open",
-                    fallbackWebURL: nil
+                    fallbackWebURL: nil,
+                    explain: dsReasons.isEmpty ? "idle" : dsReasons.joined(separator: "; ")
                 )
             )
         }

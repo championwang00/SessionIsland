@@ -67,40 +67,52 @@ struct SessionCollector: Sendable {
         cache: CollectorCache? = nil
     ) -> [SessionItem] {
         var all: [SessionItem] = []
+        let totalState = Obs.collectSignpost.beginInterval("collectAll")
+        defer { Obs.collectSignpost.endInterval("collectAll", totalState) }
 
+        let sAgy = Obs.collectSignpost.beginInterval("provider", "antigravity")
         let agy = antigravityProvider.collect(
             frontmostBundleId: frontmostBundleId,
             preferences: preferences,
             includeIdleHistory: includeIdleHistory
         )
+        Obs.collectSignpost.endInterval("provider", sAgy)
         all.append(contentsOf: cache?.merge(provider: .antigravity, newItems: agy) ?? (agy ?? []))
 
+        let sCodex = Obs.collectSignpost.beginInterval("provider", "gpt")
         let codex = codexProvider.collect(
             frontmostBundleId: frontmostBundleId,
             preferences: preferences,
             includeIdleHistory: includeIdleHistory
         )
+        Obs.collectSignpost.endInterval("provider", sCodex)
         all.append(contentsOf: cache?.merge(provider: .gpt, newItems: codex) ?? (codex ?? []))
 
+        let sGrok = Obs.collectSignpost.beginInterval("provider", "grokBot")
         let grok = grokBotProvider.collect(
             frontmostBundleId: frontmostBundleId,
             preferences: preferences,
             includeIdleHistory: includeIdleHistory
         )
+        Obs.collectSignpost.endInterval("provider", sGrok)
         all.append(contentsOf: cache?.merge(provider: .grokBot, newItems: grok) ?? (grok ?? []))
 
+        let sDsh = Obs.collectSignpost.beginInterval("provider", "deepseek")
         let dsh = deepseekProvider.collect(
             frontmostBundleId: frontmostBundleId,
             preferences: preferences,
             includeIdleHistory: includeIdleHistory
         )
+        Obs.collectSignpost.endInterval("provider", sDsh)
         all.append(contentsOf: cache?.merge(provider: .deepseek, newItems: dsh) ?? (dsh ?? []))
 
+        let sClaude = Obs.collectSignpost.beginInterval("provider", "claude")
         let claude = claudeProvider.collect(
             frontmostBundleId: frontmostBundleId,
             preferences: preferences,
             includeIdleHistory: includeIdleHistory
         )
+        Obs.collectSignpost.endInterval("provider", sClaude)
         all.append(contentsOf: cache?.merge(provider: .claude, newItems: claude) ?? (claude ?? []))
 
         return all

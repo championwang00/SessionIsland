@@ -7,15 +7,13 @@ let package = Package(
         .macOS(.v14)
     ],
     products: [
+        .library(name: "SessionIslandCore", targets: ["SessionIslandCore"]),
         .executable(name: "SessionIsland", targets: ["SessionIsland"])
     ],
     targets: [
-        .executableTarget(
-            name: "SessionIsland",
+        .target(
+            name: "SessionIslandCore",
             path: "Sources/SessionIsland",
-            swiftSettings: [
-                .unsafeFlags(["-parse-as-library"])
-            ],
             linkerSettings: [
                 .linkedLibrary("sqlite3"),
                 .linkedFramework("AppKit"),
@@ -24,6 +22,16 @@ let package = Package(
                 .linkedFramework("ServiceManagement"),
                 .linkedFramework("UserNotifications")
             ]
+        ),
+        .executableTarget(
+            name: "SessionIsland",
+            dependencies: ["SessionIslandCore"],
+            path: "Sources/SessionIslandMain"
+        ),
+        .testTarget(
+            name: "SessionIslandTests",
+            dependencies: ["SessionIslandCore"],
+            path: "Tests/SessionIslandTests"
         )
     ]
 )

@@ -8,18 +8,20 @@ struct AntigravityProvider {
     private let annotationsDir: String
     private let presenceDir: String
     private let brainDir: String
+    private let enableLiveAX: Bool
 
     private static let liveCacheLock = NSLock()
     private static var cachedWaitingPermissionIds: Set<String> = []
     private static var cachedWaitingCheckedAt: TimeInterval = 0
     private static let liveCacheTTL: TimeInterval = 2.5
 
-    init(homeDirectory: String = NSHomeDirectory()) {
+    init(homeDirectory: String = NSHomeDirectory(), enableLiveAX: Bool = true) {
         self.baseDir = (homeDirectory as NSString).appendingPathComponent(".gemini/antigravity")
         self.dbPath = (baseDir as NSString).appendingPathComponent("conversation_summaries.db")
         self.annotationsDir = (baseDir as NSString).appendingPathComponent("annotations")
         self.presenceDir = (baseDir as NSString).appendingPathComponent("presence")
         self.brainDir = (baseDir as NSString).appendingPathComponent("brain")
+        self.enableLiveAX = enableLiveAX
     }
 
     var watchPaths: [String] {
@@ -63,7 +65,7 @@ struct AntigravityProvider {
             return nil
         }
 
-        let waitingPermissionIds = scanLivePermissionWindows(parentBySubId: parentBySubId)
+        let waitingPermissionIds = enableLiveAX ? scanLivePermissionWindows(parentBySubId: parentBySubId) : []
 
         // R5：每轮只用 libproc 扫一次 Antigravity 进程（含 language_server）打开的 presence/*.lock，零锁竞争
         let openPresenceLocks = ProcessFDScanner.openFiles(
@@ -184,6 +186,13 @@ struct AntigravityProvider {
 
             let lastUsedSec = max(lastModifiedSec, annotation.lastViewSeconds, lastUserInputSec)
 
+            var agReasons: [String] = []
+            if isWaitingPermission { agReasons.append("AX permission card") }
+            if hasTranscriptWaiting { agReasons.append("transcript/metadata pending") }
+            if rawRunning { agReasons.append("db status=\(statusStr) nfi=\(notFullyIdle ? 1 : 0) subs=\(subCount)") }
+            else if effectiveRunning { agReasons.append("running grace") }
+            if isUnreadInApp { agReasons.append(annotation.markedAsUnread ? "marked_as_unread" : "lastModified>lastView") }
+
             results.append(
                 SessionItem(
                     key: key,
@@ -205,7 +214,8 @@ struct AntigravityProvider {
                     isMarkedUnread: annotation.markedAsUnread,
                     deepLinkURL: nil,
                     filterPageURL: filterURL,
-                    fallbackWebURL: nil
+                    fallbackWebURL: nil,
+                    explain: agReasons.isEmpty ? "db idle" : agReasons.joined(separator: "; ")
                 )
             )
         }
