@@ -1,0 +1,520 @@
+import AppKit
+import ApplicationServices
+import Foundation
+
+struct AntigravityProvider {
+    private let baseDir: String
+    private let dbPath: String
+    private let annotationsDir: String
+    private let presenceDir: String
+    private let brainDir: String
+
+    private static let liveCacheLock = NSLock()
+    private static var cachedWaitingPermissionIds: Set<String> = []
+    private static var cachedWaitingCheckedAt: TimeInterval = 0
+    private static let liveCacheTTL: TimeInterval = 2.5
+
+    init(homeDirectory: String = NSHomeDirectory()) {
+        self.baseDir = (homeDirectory as NSString).appendingPathComponent(".gemini/antigravity")
+        self.dbPath = (baseDir as NSString).appendingPathComponent("conversation_summaries.db")
+        self.annotationsDir = (baseDir as NSString).appendingPathComponent("annotations")
+        self.presenceDir = (baseDir as NSString).appendingPathComponent("presence")
+        self.brainDir = (baseDir as NSString).appendingPathComponent("brain")
+    }
+
+    var watchPaths: [String] {
+        [dbPath, dbPath + "-wal", annotationsDir, presenceDir]
+    }
+
+    /// 返回 nil 表示数据库瞬时锁忙，外层沿用上一帧避免列表闪烁
+    func collect(frontmostBundleId: String?, preferences: AppPreferences, includeIdleHistory: Bool) -> [SessionItem]? {
+        guard FileManager.default.fileExists(atPath: dbPath) else { return [] }
+
+        let subagentSQL = """
+        SELECT conversation_id, parent_conversation_id
+        FROM conversation_summaries
+        WHERE killed = 0
+          AND nesting_depth > 0
+          AND (status IN ('CASCADE_RUN_STATUS_RUNNING', 'CASCADE_RUN_STATUS_BUSY', 'CASCADE_RUN_STATUS_CANCELING') OR not_fully_idle != 0);
+        """
+        var subagentCounts: [String: Int] = [:]
+        var activeSubIdsByParent: [String: [String]] = [:]
+        var parentBySubId: [String: String] = [:]
+        if let subRows = SQLiteReader.queryOptional(path: dbPath, sql: subagentSQL) {
+            for row in subRows {
+                if let sid = row["conversation_id"]?.stringValue, !sid.isEmpty,
+                   let pid = row["parent_conversation_id"]?.stringValue, !pid.isEmpty {
+                    subagentCounts[pid, default: 0] += 1
+                    activeSubIdsByParent[pid, default: []].append(sid)
+                    parentBySubId[sid] = pid
+                }
+            }
+        }
+
+        let mainSQL = """
+        SELECT conversation_id, title, preview, step_count, last_modified_time,
+               workspace_uris, status, project_id, not_fully_idle, last_user_input_time
+        FROM conversation_summaries
+        WHERE killed = 0 AND nesting_depth = 0
+        ORDER BY last_modified_time DESC
+        LIMIT 500;
+        """
+        guard let rows = SQLiteReader.queryOptional(path: dbPath, sql: mainSQL) else {
+            return nil
+        }
+
+        let waitingPermissionIds = scanLivePermissionWindows(parentBySubId: parentBySubId)
+
+        let receiptStore = ViewReceiptStore.shared
+        let isClientFrontmost = (frontmostBundleId == SessionProviderKind.antigravity.bundleIdentifier)
+
+        var results: [SessionItem] = []
+        var idleKeptCount = 0
+
+        for row in rows {
+            guard let cid = row["conversation_id"]?.stringValue, !cid.isEmpty else { continue }
+
+            let annotation = parseAnnotation(conversationId: cid)
+            if annotation.archived { continue }
+
+            let annTitle = annotation.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let dbTitle = row["title"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let preview = TextSanitizer.cleanPreview(row["preview"]?.stringValue)
+            if annTitle.isEmpty && dbTitle.isEmpty && preview.isEmpty {
+                continue
+            }
+            let title = !annTitle.isEmpty ? annTitle : (!dbTitle.isEmpty ? dbTitle : preview)
+
+            let stepCount = row["step_count"]?.intValue
+            let statusStr = row["status"]?.stringValue ?? ""
+            let notFullyIdle = row["not_fully_idle"]?.boolValue ?? false
+            let activeSubs = activeSubIdsByParent[cid] ?? []
+            let subCount = subagentCounts[cid] ?? 0
+            let rawRunning = (
+                statusStr == "CASCADE_RUN_STATUS_RUNNING"
+                || statusStr == "CASCADE_RUN_STATUS_BUSY"
+                || statusStr == "CASCADE_RUN_STATUS_CANCELING"
+                || notFullyIdle
+                || subCount > 0
+            )
+
+            let lastModified = DateParser.parseTimestamp(row["last_modified_time"]?.stringValue) ?? Date(timeIntervalSince1970: 0)
+            let lastUserInput = DateParser.parseTimestamp(row["last_user_input_time"]?.stringValue)
+            let lastModifiedSec = lastModified.timeIntervalSince1970
+            let lastUserInputSec = lastUserInput?.timeIntervalSince1970 ?? 0
+
+            let workspacePath = parseFirstWorkspacePath(row["workspace_uris"]?.stringValue)
+            let rawProjectId = row["project_id"]?.stringValue
+            let projectId = (rawProjectId?.isEmpty == true || rawProjectId == "outside-of-project") ? nil : rawProjectId
+
+            let lockPath = (presenceDir as NSString).appendingPathComponent("\(cid).lock")
+            let isPresenceLocked = FileLockProbe.isLockedByAnotherProcess(atPath: lockPath)
+
+            let key = "antigravity:\(cid)"
+
+            // 1. 进行中判定（含 3.5 秒瞬时防抖；结束后清理运行记录，不加本地死锁）
+            let effectiveRunning: Bool
+            if rawRunning {
+                receiptStore.recordRunningNow(key: key)
+                effectiveRunning = true
+            } else if receiptStore.isWithinRunningGracePeriod(key: key, graceSeconds: 3.5) {
+                effectiveRunning = true
+            } else {
+                receiptStore.clearRunning(key: key)
+                effectiveRunning = false
+            }
+
+            // 2. 1:1 复刻 Antigravity main.js 的 Ao(a) 未读判定
+            let lastModifiedWholeSec = Double(Int64(lastModifiedSec))
+            let isUnreadInApp = annotation.markedAsUnread || (lastModifiedWholeSec > 0 && lastModifiedWholeSec > annotation.lastViewSeconds)
+            let isUserActivelyViewing = isClientFrontmost && isPresenceLocked && !isUnreadInApp
+
+            // 3. 双重检测「待授权 / 待处理」
+            let isWaitingPermission = waitingPermissionIds.contains(cid)
+                || activeSubs.contains(where: { waitingPermissionIds.contains($0) })
+            let shouldCheckTranscript = effectiveRunning || isUnreadInApp || !activeSubs.isEmpty
+            let hasTranscriptWaiting = shouldCheckTranscript && (
+                hasPendingInteractionInTranscript(conversationId: cid, isUnreadInApp: isUnreadInApp)
+                || activeSubs.contains(where: { hasPendingInteractionInTranscript(conversationId: $0, isUnreadInApp: isUnreadInApp) })
+            )
+            let isWaitingInApp = isWaitingPermission || hasTranscriptWaiting
+
+            // 全局铁律：.waitingInput 必须放在 .running 之前！
+            let phase: SessionPhase
+            if isWaitingInApp {
+                phase = .waitingInput
+            } else if effectiveRunning {
+                phase = .running
+            } else if isUnreadInApp {
+                phase = .completedUnread
+            } else if includeIdleHistory && idleKeptCount < 25 {
+                idleKeptCount += 1
+                phase = .idleRead
+            } else {
+                continue
+            }
+
+            var metaParts: [String] = []
+            if let ws = workspacePath {
+                metaParts.append(URL(fileURLWithPath: ws).lastPathComponent)
+            }
+            if let steps = stepCount, steps > 0 {
+                metaParts.append("\(steps) 步")
+            }
+            if subCount > 0 {
+                metaParts.append("\(subCount) 子代理")
+            }
+            if !preview.isEmpty && preview != title {
+                metaParts.append(preview)
+            }
+            let subtitle = metaParts.joined(separator: " · ")
+
+            let encodedProj = projectId?.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+            let filterURL = encodedProj.isEmpty
+                ? "antigravity://open"
+                : "antigravity://open?project=\(encodedProj)"
+
+            let lastUsedSec = max(lastModifiedSec, annotation.lastViewSeconds, lastUserInputSec)
+
+            results.append(
+                SessionItem(
+                    key: key,
+                    rawId: cid,
+                    provider: .antigravity,
+                    title: title,
+                    subtitle: subtitle.isEmpty ? "Anti-gravity 任务" : subtitle,
+                    phase: phase,
+                    updatedAt: lastModified,
+                    lastUsedAt: Date(timeIntervalSince1970: lastUsedSec),
+                    lastUserInputAt: lastUserInput,
+                    workspacePath: workspacePath,
+                    projectId: projectId,
+                    hostId: nil,
+                    stepCount: stepCount,
+                    subagentCount: subCount,
+                    isCurrentlyFocusedInClient: isUserActivelyViewing,
+                    isAutomation: false,
+                    isMarkedUnread: annotation.markedAsUnread,
+                    deepLinkURL: nil,
+                    filterPageURL: filterURL,
+                    fallbackWebURL: nil
+                )
+            )
+        }
+
+        return results
+    }
+
+    // MARK: - 实时窗口 AX 授权卡片检测（2.5s TTL 缓存，单窗最多扫 500 节点）
+
+    private func scanLivePermissionWindows(parentBySubId: [String: String]) -> Set<String> {
+        guard AXIsProcessTrusted() else { return [] }
+
+        let now = Date().timeIntervalSince1970
+        Self.liveCacheLock.lock()
+        if Self.cachedWaitingCheckedAt > 0 && now - Self.cachedWaitingCheckedAt <= Self.liveCacheTTL {
+            let cached = Self.cachedWaitingPermissionIds
+            Self.liveCacheLock.unlock()
+            return cached
+        }
+        Self.liveCacheLock.unlock()
+
+        func storeCache(_ ids: Set<String>) -> Set<String> {
+            Self.liveCacheLock.lock()
+            Self.cachedWaitingPermissionIds = ids
+            Self.cachedWaitingCheckedAt = Date().timeIntervalSince1970
+            Self.liveCacheLock.unlock()
+            return ids
+        }
+
+        let currentPid = ProcessInfo.processInfo.processIdentifier
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: SessionProviderKind.antigravity.bundleIdentifier)
+            .first(where: { $0.processIdentifier != currentPid && !$0.isTerminated }) else {
+            return storeCache([])
+        }
+
+        let appElem = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetAttributeValue(appElem, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+
+        var windowsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+              let windows = windowsRef as? [AXUIElement], !windows.isEmpty else {
+            return storeCache([])
+        }
+
+        var waitingIds = Set<String>()
+
+        for win in windows {
+            var queue: [AXUIElement] = [win]
+            var visited = 0
+            var activeCid: String?
+
+            var hasExclusiveAuthBtn = false
+            var hasAllowOrApproveBtn = false
+            var hasRejectOrDenyBtn = false
+            var hasCancelBtn = false
+
+            while !queue.isEmpty && visited < 500 {
+                let node = queue.removeFirst()
+                visited += 1
+
+                let desc = axString(node, kAXDescriptionAttribute as CFString) ?? ""
+                // 跳过侧边栏与内嵌网页 Cookie 同意框，避免误抓侧边栏 /c/<uuid> 或无关按钮
+                if desc == "Sidebar" || desc == "Consent Manager" {
+                    continue
+                }
+
+                let role = axString(node, kAXRoleAttribute as CFString) ?? ""
+                if activeCid == nil && (role == "AXWebArea" || role == "AXLink") {
+                    if let urlStr = axURLString(node), let extracted = extractConversationId(from: urlStr) {
+                        activeCid = extracted
+                    }
+                }
+
+                if role == (kAXButtonRole as String) {
+                    let bTitle = (axString(node, kAXTitleAttribute as CFString) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let bDesc = desc.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let candidates = [bTitle, bDesc].filter { !$0.isEmpty }
+                    for label in candidates {
+                        let lower = label.lowercased()
+                        if isExclusiveAuthButton(lower) {
+                            hasExclusiveAuthBtn = true
+                        }
+                        if isAllowOrApproveButton(label: label, lower: lower) {
+                            hasAllowOrApproveBtn = true
+                        }
+                        if isRejectOrDenyButton(label: label, lower: lower) {
+                            hasRejectOrDenyBtn = true
+                        }
+                        if lower == "cancel" || label == "取消" {
+                            hasCancelBtn = true
+                        }
+                    }
+                }
+
+                if let children = axChildren(node), !children.isEmpty {
+                    queue.append(contentsOf: children.prefix(150))
+                }
+            }
+
+            let windowHasAuthCard = hasExclusiveAuthBtn || (hasAllowOrApproveBtn && (hasRejectOrDenyBtn || hasCancelBtn))
+            if windowHasAuthCard, let cid = activeCid {
+                waitingIds.insert(cid)
+                if let parentCid = parentBySubId[cid] {
+                    waitingIds.insert(parentCid)
+                }
+            }
+        }
+
+        return storeCache(waitingIds)
+    }
+
+    private func extractConversationId(from urlStr: String) -> String? {
+        guard let range = urlStr.range(of: "/c/") else { return nil }
+        let after = urlStr[range.upperBound...]
+        let idPart = after.split(whereSeparator: { $0 == "?" || $0 == "#" || $0 == "/" }).first
+        guard let idStr = idPart, !idStr.isEmpty else { return nil }
+        return String(idStr)
+    }
+
+    private func isExclusiveAuthButton(_ lower: String) -> Bool {
+        lower == "always allow" || lower == "allow once" || lower == "run command"
+            || lower.hasPrefix("always allow ") || lower.hasPrefix("allow once ")
+    }
+
+    private func isAllowOrApproveButton(label: String, lower: String) -> Bool {
+        let exactLower: Set<String> = ["approve", "allow", "always allow", "allow once", "run", "accept", "run command"]
+        if exactLower.contains(lower) { return true }
+        return label == "允许" || label == "批准"
+    }
+
+    private func isRejectOrDenyButton(label: String, lower: String) -> Bool {
+        let exactLower: Set<String> = ["reject", "deny", "decline"]
+        if exactLower.contains(lower) { return true }
+        return label == "拒绝"
+    }
+
+    private func axChildren(_ element: AXUIElement) -> [AXUIElement]? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &ref) == .success else {
+            return nil
+        }
+        return ref as? [AXUIElement]
+    }
+
+    private func axString(_ element: AXUIElement, _ attr: CFString) -> String? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attr, &ref) == .success else { return nil }
+        return ref as? String
+    }
+
+    private func axURLString(_ element: AXUIElement) -> String? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXURLAttribute as CFString, &ref) == .success,
+              let val = ref else {
+            return nil
+        }
+        if let url = val as? URL { return url.absoluteString }
+        return val as? String
+    }
+
+    /// 检测会话或子代理末尾是否处于 ask_question / RequestFeedback 待用户处理状态（读取尾部 16_384 字节并丢弃截断首行）
+    private func hasPendingInteractionInTranscript(conversationId: String, isUnreadInApp: Bool) -> Bool {
+        let cidBrainDir = (brainDir as NSString).appendingPathComponent(conversationId)
+        let transcriptPath = ((cidBrainDir as NSString)
+            .appendingPathComponent(".system_generated/logs") as NSString)
+            .appendingPathComponent("transcript.jsonl")
+
+        if let handle = FileHandle(forReadingAtPath: transcriptPath) {
+            defer { try? handle.close() }
+            let maxBytes = 16_384
+            if let fileSize = try? handle.seekToEnd() {
+                let wasTruncated = fileSize > UInt64(maxBytes)
+                let offset = wasTruncated ? fileSize - UInt64(maxBytes) : 0
+                if (try? handle.seek(toOffset: offset)) != nil {
+                    let data = handle.readDataToEndOfFile()
+                    let text = String(decoding: data, as: UTF8.self)
+                    var body = text[...]
+                    if wasTruncated, let firstNl = body.firstIndex(of: "\n") {
+                        body = body[body.index(after: firstNl)...]
+                    } else if wasTruncated {
+                        body = body[body.endIndex...]
+                    }
+
+                    var pendingInTranscript = false
+                    for line in body.split(separator: "\n", omittingEmptySubsequences: true) {
+                        guard let lineData = line.data(using: .utf8),
+                              let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
+                            continue
+                        }
+                        let source = obj["source"] as? String ?? ""
+                        let type = obj["type"] as? String ?? ""
+                        let role = obj["role"] as? String ?? ""
+                        if source == "USER_EXPLICIT" || type == "USER_INPUT" || role == "user" {
+                            pendingInTranscript = false
+                            continue
+                        }
+                        if let toolCalls = obj["tool_calls"] as? [[String: Any]] {
+                            var triggered = false
+                            for call in toolCalls {
+                                let name = call["name"] as? String ?? ""
+                                if name == "ask_question" {
+                                    triggered = true
+                                    break
+                                }
+                                if let args = call["args"] as? [String: Any],
+                                   let metaStr = args["ArtifactMetadata"] as? String,
+                                   (metaStr.contains("\"RequestFeedback\":true") || metaStr.contains("\"RequestFeedback\": true")) {
+                                    triggered = true
+                                    break
+                                }
+                            }
+                            if triggered {
+                                pendingInTranscript = true
+                            }
+                        }
+                    }
+                    if pendingInTranscript {
+                        return true
+                    }
+                }
+            }
+        }
+
+        if isUnreadInApp, let files = try? FileManager.default.contentsOfDirectory(atPath: cidBrainDir) {
+            for fn in files where fn.hasSuffix(".metadata.json") {
+                let metaPath = (cidBrainDir as NSString).appendingPathComponent(fn)
+                if let content = try? String(contentsOfFile: metaPath, encoding: .utf8),
+                   content.contains("\"requestFeedback\": true")
+                    || content.contains("\"requestFeedback\":true")
+                    || content.contains("\"RequestFeedback\": true")
+                    || content.contains("\"RequestFeedback\":true") {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    private struct AnnotationInfo {
+        var title: String?
+        var lastViewSeconds: TimeInterval = 0
+        var archived: Bool = false
+        var markedAsUnread: Bool = false
+    }
+
+    private func parseAnnotation(conversationId: String) -> AnnotationInfo {
+        let path = (annotationsDir as NSString).appendingPathComponent("\(conversationId).pbtxt")
+        guard let content = try? String(contentsOfFile: path, encoding: .utf8) else {
+            return AnnotationInfo()
+        }
+
+        var info = AnnotationInfo()
+
+        if content.contains("archived:true") || content.contains("archived: true") {
+            info.archived = true
+        }
+        if content.contains("marked_as_unread:true") || content.contains("marked_as_unread: true") {
+            info.markedAsUnread = true
+        }
+
+        if let titleRange = content.range(of: #"title:\s*"([^"]*)""#, options: .regularExpression) {
+            let matched = String(content[titleRange])
+            if let firstQuote = matched.firstIndex(of: "\""),
+               let lastQuote = matched.lastIndex(of: "\""),
+               firstQuote < lastQuote {
+                let inner = String(matched[matched.index(after: firstQuote)..<lastQuote])
+                if !inner.isEmpty {
+                    info.title = inner
+                }
+            }
+        }
+
+        if let viewRange = content.range(
+            of: #"last_user_view_time:\s*\{\s*seconds:\s*(\d+)(?:\s+nanos:\s*(\d+))?\s*\}"#,
+            options: .regularExpression
+        ) {
+            let matched = String(content[viewRange])
+            let numbers = matched
+                .components(separatedBy: CharacterSet.decimalDigits.inverted)
+                .filter { !$0.isEmpty }
+            if let secStr = numbers.first, let sec = Double(secStr) {
+                var total = sec
+                if numbers.count >= 2, let nanos = Double(numbers[1]) {
+                    total += nanos / 1_000_000_000.0
+                }
+                info.lastViewSeconds = total
+            }
+        }
+
+        return info
+    }
+
+    private func parseFirstWorkspacePath(_ raw: String?) -> String? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        if raw.hasPrefix("["),
+           let data = raw.data(using: .utf8),
+           let arr = try? JSONSerialization.jsonObject(with: data) as? [String],
+           let first = arr.first {
+            return cleanFileURI(first)
+        }
+        let firstToken = raw.components(separatedBy: CharacterSet(charactersIn: ",\n ")).first { !$0.isEmpty }
+        if let firstToken {
+            return cleanFileURI(firstToken)
+        }
+        return nil
+    }
+
+    private func cleanFileURI(_ uri: String) -> String? {
+        if uri.hasPrefix("file://"), let url = URL(string: uri) {
+            return url.path
+        }
+        if uri.hasPrefix("/") {
+            return uri
+        }
+        return nil
+    }
+}

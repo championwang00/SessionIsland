@@ -1,0 +1,52 @@
+import AppKit
+import Foundation
+
+@main
+struct SessionIslandMain {
+    static func main() {
+        let args = CommandLine.arguments
+        if args.contains("--dump-sessions") || args.contains("--dump-recent") {
+            let items = args.contains("--dump-recent")
+                ? SessionMonitor.dumpRecentSessionsSync()
+                : SessionMonitor.dumpSessionsSync()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            if let data = try? encoder.encode(items),
+               let str = String(data: data, encoding: .utf8) {
+                print(str)
+            } else {
+                print("[]")
+            }
+            return
+        }
+
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.setActivationPolicy(.accessory)
+        app.run()
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let monitor = SessionMonitor.shared
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        monitor.start()
+        IslandWindowController.shared.setup(monitor: monitor)
+        if CommandLine.arguments.contains("--trigger-ax-prompt") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                if !SessionNavigator.shared.isAccessibilityTrusted() {
+                    SessionNavigator.shared.triggerSystemAccessibilityPrompt()
+                }
+            }
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        IslandWindowController.shared.teardown()
+        monitor.stop()
+    }
+}

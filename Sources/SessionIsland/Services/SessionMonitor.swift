@@ -1,0 +1,631 @@
+import AppKit
+import ApplicationServices
+import Combine
+import Foundation
+@preconcurrency import UserNotifications
+
+enum IslandPresentationMode: Equatable {
+    case compact
+    case expanded
+}
+
+struct PillUpdateBanner: Equatable {
+    let id: UUID
+    let item: SessionItem
+    let statusSummary: String
+}
+
+final class CollectorCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastByProvider: [SessionProviderKind: [SessionItem]] = [:]
+
+    func merge(provider: SessionProviderKind, newItems: [SessionItem]?) -> [SessionItem] {
+        lock.lock()
+        defer { lock.unlock() }
+        if let newItems {
+            lastByProvider[provider] = newItems
+            return newItems
+        }
+        return lastByProvider[provider] ?? []
+    }
+}
+
+struct SessionCollector: Sendable {
+    let antigravityProvider = AntigravityProvider()
+    let codexProvider = CodexGPTProvider()
+    let grokBotProvider = GrokBotProvider()
+    let deepseekProvider = DeepSeekProvider()
+    let claudeProvider = ClaudeProvider()
+
+    var allWatchPaths: [String] {
+        antigravityProvider.watchPaths
+            + codexProvider.watchPaths
+            + grokBotProvider.watchPaths
+            + deepseekProvider.watchPaths
+            + claudeProvider.watchPaths
+    }
+
+    func collectAll(
+        frontmostBundleId: String?,
+        preferences: AppPreferences,
+        includeIdleHistory: Bool,
+        cache: CollectorCache? = nil
+    ) -> [SessionItem] {
+        var all: [SessionItem] = []
+
+        let agy = antigravityProvider.collect(
+            frontmostBundleId: frontmostBundleId,
+            preferences: preferences,
+            includeIdleHistory: includeIdleHistory
+        )
+        all.append(contentsOf: cache?.merge(provider: .antigravity, newItems: agy) ?? (agy ?? []))
+
+        let codex = codexProvider.collect(
+            frontmostBundleId: frontmostBundleId,
+            preferences: preferences,
+            includeIdleHistory: includeIdleHistory
+        )
+        all.append(contentsOf: cache?.merge(provider: .gpt, newItems: codex) ?? (codex ?? []))
+
+        let grok = grokBotProvider.collect(
+            frontmostBundleId: frontmostBundleId,
+            preferences: preferences,
+            includeIdleHistory: includeIdleHistory
+        )
+        all.append(contentsOf: cache?.merge(provider: .grokBot, newItems: grok) ?? (grok ?? []))
+
+        let dsh = deepseekProvider.collect(
+            frontmostBundleId: frontmostBundleId,
+            preferences: preferences,
+            includeIdleHistory: includeIdleHistory
+        )
+        all.append(contentsOf: cache?.merge(provider: .deepseek, newItems: dsh) ?? (dsh ?? []))
+
+        let claude = claudeProvider.collect(
+            frontmostBundleId: frontmostBundleId,
+            preferences: preferences,
+            includeIdleHistory: includeIdleHistory
+        )
+        all.append(contentsOf: cache?.merge(provider: .claude, newItems: claude) ?? (claude ?? []))
+
+        return all
+    }
+}
+
+@MainActor
+final class SessionMonitor: ObservableObject {
+    static let shared = SessionMonitor()
+
+    @Published private(set) var items: [SessionItem] = []
+    @Published private(set) var allRecentItems: [SessionItem] = []
+    @Published private(set) var lastUpdated: Date = Date()
+    @Published var presentationMode: IslandPresentationMode = .compact
+    @Published var activeUpdateBanner: PillUpdateBanner? = nil
+    @Published var isPinned: Bool = false
+    @Published var isHoveringIsland: Bool = false
+    @Published var showSettings: Bool = false
+    @Published var statusFilter: StatusFilter = .allAttention
+    @Published var providerFilter: SessionProviderKind? = nil
+    @Published private(set) var axPermissionHintVisible: Bool = false
+    @Published private(set) var isAXTrusted: Bool = true
+
+    private let preferences = AppPreferences.shared
+    private let workerQueue = DispatchQueue(label: "com.sessionisland.monitor", qos: .utility)
+    private let collector = SessionCollector()
+    private let collectorCache = CollectorCache()
+    private var lastAXCheckAt: Date = .distantPast
+    private var lastPrewarmAt: Date = .distantPast
+    private var lastWrittenAXDiag: AXAccessDiagnostics?
+
+    private struct SessionSignature: Equatable {
+        let phase: SessionPhase
+        let stepCount: Int
+        let updatedSec: Int64
+    }
+
+    private var previousSignatures: [String: SessionSignature] = [:]
+    private var hasCompletedInitialScan = false
+
+    private var pollTimer: Timer?
+    private var bannerDismissTask: Task<Void, Never>?
+    private var hoverExpandTask: Task<Void, Never>?
+    private var hoverCollapseTask: Task<Void, Never>?
+    private var watchers: [DispatchSourceFileSystemObject] = []
+    private var watchedFDs: [Int32] = []
+    private var pendingDebounceWork: DispatchWorkItem?
+    private var isScanning = false
+    private var jumpRunningCursor = 0
+    private var workspaceObservers: [NSObjectProtocol] = []
+
+    var runningCount: Int {
+        items.filter { $0.phase == .running }.count
+    }
+
+    var waitingInputCount: Int {
+        items.filter { $0.phase == .waitingInput }.count
+    }
+
+    var unreadCount: Int {
+        items.filter { $0.phase == .completedUnread }.count
+    }
+
+    var totalAttentionCount: Int {
+        items.count
+    }
+
+    var runningItems: [SessionItem] {
+        items.filter { $0.phase == .running || $0.phase == .waitingInput }
+    }
+
+    var filteredDisplayItems: [SessionItem] {
+        if statusFilter == .recent {
+            return allRecentItems.filter { item in
+                (providerFilter == nil) || (item.provider == providerFilter)
+            }
+        }
+        return items.filter { item in
+            let matchesStatus = statusFilter.matches(item.phase)
+            let matchesProvider = (providerFilter == nil) || (item.provider == providerFilter)
+            return matchesStatus && matchesProvider
+        }
+    }
+
+    var availableProviders: [SessionProviderKind] {
+        let present = Set((statusFilter == .recent ? allRecentItems : items).map { $0.provider })
+        var base: [SessionProviderKind] = [.antigravity, .gpt, .grokBot, .deepseek]
+        if present.contains(.claude) || FileManager.default.fileExists(atPath: SessionProviderKind.claude.appPath) {
+            base.append(.claude)
+        }
+        return base
+    }
+
+    func count(for status: StatusFilter) -> Int {
+        if status == .recent {
+            return allRecentItems.count
+        }
+        return items.filter { status.matches($0.phase) }.count
+    }
+
+    func count(for provider: SessionProviderKind?) -> Int {
+        let statusMatched: [SessionItem]
+        if statusFilter == .recent {
+            statusMatched = allRecentItems
+        } else {
+            statusMatched = items.filter { statusFilter.matches($0.phase) }
+        }
+        guard let provider else { return statusMatched.count }
+        return statusMatched.filter { $0.provider == provider }.count
+    }
+
+    private init() {}
+
+    func start() {
+        setupFileWatchers()
+        setupWorkspaceObservers()
+
+        pollTimer?.invalidate()
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshNow()
+            }
+        }
+        if let pollTimer {
+            RunLoop.main.add(pollTimer, forMode: .common)
+        }
+        refreshNow()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            self?.refreshAXTrustState(forceWriteSnapshot: true)
+        }
+    }
+
+    func stop() {
+        pollTimer?.invalidate()
+        pollTimer = nil
+        for source in watchers { source.cancel() }
+        watchers.removeAll()
+        for fd in watchedFDs { Darwin.close(fd) }
+        watchedFDs.removeAll()
+        for obs in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        workspaceObservers.removeAll()
+    }
+
+    func setAXPermissionHint(_ visible: Bool) {
+        axPermissionHintVisible = visible
+    }
+
+    func refreshAXTrustState(forceWriteSnapshot: Bool = false, allowPrewarm: Bool = false) {
+        let now = Date()
+        if !forceWriteSnapshot && isAXTrusted && now.timeIntervalSince(lastAXCheckAt) < 12.0 {
+            return
+        }
+
+        let diag = SessionNavigator.shared.checkEffectiveAccessibilityAccess(includeLinkCount: forceWriteSnapshot)
+        lastAXCheckAt = now
+        let trusted = diag.effectiveAXTrusted
+
+        if isAXTrusted != trusted {
+            isAXTrusted = trusted
+        }
+        if trusted {
+            if axPermissionHintVisible {
+                axPermissionHintVisible = false
+            }
+            if forceWriteSnapshot || allowPrewarm || now.timeIntervalSince(lastPrewarmAt) >= 15.0 {
+                lastPrewarmAt = now
+                workerQueue.async {
+                    SessionNavigator.shared.prewarmElectronAccessibility()
+                }
+            }
+        }
+
+        let shouldWrite = forceWriteSnapshot
+            || lastWrittenAXDiag?.effectiveAXTrusted != diag.effectiveAXTrusted
+            || lastWrittenAXDiag?.liveProbeErrorCode != diag.liveProbeErrorCode
+
+        if shouldWrite {
+            lastWrittenAXDiag = diag
+            writeRuntimeStatusSnapshot(diag)
+        }
+    }
+
+    private func writeRuntimeStatusSnapshot(_ diag: AXAccessDiagnostics) {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
+        let dir = appSupport.appendingPathComponent("SessionIsland", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fileURL = dir.appendingPathComponent("runtime_status.json")
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(diag) {
+            try? data.write(to: fileURL, options: .atomic)
+        }
+    }
+
+    func refreshNow() {
+        refreshAXTrustState()
+        guard !isScanning else { return }
+        isScanning = true
+
+        let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let prefs = preferences
+        let localCollector = collector
+        let cache = collectorCache
+
+        workerQueue.async { [weak self] in
+            guard let self else { return }
+            let collected = localCollector.collectAll(
+                frontmostBundleId: frontBundle,
+                preferences: prefs,
+                includeIdleHistory: true,
+                cache: cache
+            )
+            let attentionOnly = collected
+                .filter { $0.phase.isActionable }
+                .sorted { lhs, rhs in
+                    if lhs.phase.sortPriority != rhs.phase.sortPriority {
+                        return lhs.phase.sortPriority < rhs.phase.sortPriority
+                    }
+                    return lhs.updatedAt > rhs.updatedAt
+                }
+            let recentAll = Self.buildSortedRecentList(from: collected)
+
+            let newlyCompleted = ViewReceiptStore.shared.consumeNewlyCompletedItems(from: attentionOnly)
+
+            DispatchQueue.main.async {
+                let itemsChanged = (self.items != attentionOnly)
+                let recentChanged = (self.allRecentItems != recentAll)
+                if itemsChanged {
+                    self.items = attentionOnly
+                }
+                if recentChanged {
+                    self.allRecentItems = recentAll
+                }
+                if itemsChanged || recentChanged {
+                    self.lastUpdated = Date()
+                }
+                self.isScanning = false
+
+                self.detectPillUpdates(from: attentionOnly)
+                if let firstDone = newlyCompleted.first {
+                    self.handleNewlyCompletedNotification(firstDone)
+                }
+            }
+        }
+    }
+
+    nonisolated private static func buildSortedRecentList(from collected: [SessionItem]) -> [SessionItem] {
+        var perProviderRecent: [SessionItem] = []
+        for kind in SessionProviderKind.allCases {
+            let sliced = collected
+                .filter { $0.provider == kind }
+                .sorted { $0.lastUsedAt > $1.lastUsedAt }
+                .prefix(20)
+            perProviderRecent.append(contentsOf: sliced)
+        }
+        return perProviderRecent.sorted { $0.lastUsedAt > $1.lastUsedAt }
+    }
+
+    /// 供 `--dump-sessions` CLI 诊断直接调用
+    nonisolated static func dumpSessionsSync() -> [SessionItem] {
+        let localCollector = SessionCollector()
+        let prefs = AppPreferences.shared
+        return localCollector.collectAll(frontmostBundleId: nil, preferences: prefs, includeIdleHistory: false)
+            .filter { $0.phase.isActionable }
+            .sorted {
+                if $0.phase.sortPriority != $1.phase.sortPriority {
+                    return $0.phase.sortPriority < $1.phase.sortPriority
+                }
+                return $0.updatedAt > $1.updatedAt
+            }
+    }
+
+    /// 供 `--dump-recent` CLI 诊断直接调用
+    nonisolated static func dumpRecentSessionsSync() -> [SessionItem] {
+        let localCollector = SessionCollector()
+        let prefs = AppPreferences.shared
+        let collected = localCollector.collectAll(frontmostBundleId: nil, preferences: prefs, includeIdleHistory: true)
+        return buildSortedRecentList(from: collected)
+    }
+
+    // MARK: - 哪个 Session 更新，顶部胶囊就变长播报哪个
+
+    private func detectPillUpdates(from currentItems: [SessionItem]) {
+        var nextSignatures: [String: SessionSignature] = [:]
+        var changedItems: [SessionItem] = []
+
+        for item in currentItems {
+            let sig = SessionSignature(
+                phase: item.phase,
+                stepCount: item.stepCount ?? 0,
+                updatedSec: Int64(item.updatedAt.timeIntervalSince1970)
+            )
+            nextSignatures[item.key] = sig
+
+            if hasCompletedInitialScan {
+                if let prev = previousSignatures[item.key] {
+                    let stepAdvanced = sig.stepCount > prev.stepCount
+                    let phaseChanged = sig.phase != prev.phase
+                    let timeAdvanced = sig.updatedSec > prev.updatedSec + 1
+                    if stepAdvanced || phaseChanged || timeAdvanced {
+                        changedItems.append(item)
+                    }
+                } else {
+                    changedItems.append(item)
+                }
+            }
+        }
+
+        previousSignatures = nextSignatures
+
+        if !hasCompletedInitialScan {
+            hasCompletedInitialScan = true
+            if let first = currentItems.first, preferences.showToastOnCompletion {
+                triggerPillBanner(for: first, duration: 3.2)
+            }
+            return
+        }
+
+        if let priorityItem = changedItems.sorted(by: {
+            if $0.phase == .completedUnread && $1.phase != .completedUnread { return true }
+            if $0.phase != .completedUnread && $1.phase == .completedUnread { return false }
+            return $0.updatedAt > $1.updatedAt
+        }).first {
+            if preferences.showToastOnCompletion || priorityItem.phase == .running || priorityItem.phase == .waitingInput {
+                triggerPillBanner(for: priorityItem, duration: 4.2)
+            }
+        }
+    }
+
+    private func triggerPillBanner(for item: SessionItem, duration: TimeInterval) {
+        let summary: String
+        switch item.phase {
+        case .running:
+            if let steps = item.stepCount, steps > 0 {
+                summary = "\(steps)步 进行中"
+            } else {
+                summary = "进行中"
+            }
+        case .waitingInput:
+            summary = "待处理"
+        case .completedUnread:
+            summary = "未读"
+        case .idleRead:
+            summary = "已读"
+        }
+
+        activeUpdateBanner = PillUpdateBanner(id: UUID(), item: item, statusSummary: summary)
+
+        bannerDismissTask?.cancel()
+        bannerDismissTask = Task { [weak self] in
+            let ns = UInt64(duration * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: ns)
+            guard !Task.isCancelled, let self else { return }
+            self.activeUpdateBanner = nil
+        }
+    }
+
+    // MARK: - User Actions & Island Transitions
+
+    func toggleExpanded() {
+        showSettings = false
+        switch presentationMode {
+        case .expanded:
+            if !isPinned {
+                presentationMode = .compact
+            }
+        case .compact:
+            presentationMode = .expanded
+            refreshNow()
+        }
+    }
+
+    func expand() {
+        hoverCollapseTask?.cancel()
+        if presentationMode != .expanded {
+            presentationMode = .expanded
+            refreshNow()
+        }
+    }
+
+    func collapse(force: Bool = false) {
+        if isPinned && !force { return }
+        showSettings = false
+        presentationMode = .compact
+    }
+
+    func setHovering(_ hovering: Bool) {
+        isHoveringIsland = hovering
+        if hovering {
+            hoverCollapseTask?.cancel()
+            guard preferences.expandOnHover else { return }
+            if presentationMode == .compact {
+                hoverExpandTask?.cancel()
+                hoverExpandTask = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 75_000_000)
+                    guard !Task.isCancelled, let self, self.isHoveringIsland else { return }
+                    self.expand()
+                }
+            }
+        } else {
+            hoverExpandTask?.cancel()
+            if presentationMode == .expanded && !isPinned && !showSettings {
+                hoverCollapseTask?.cancel()
+                hoverCollapseTask = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 220_000_000)
+                    guard !Task.isCancelled, let self, !self.isHoveringIsland else { return }
+                    self.collapse()
+                }
+            }
+        }
+    }
+
+    func openSession(_ item: SessionItem) {
+        if activeUpdateBanner?.item.key == item.key {
+            activeUpdateBanner = nil
+        }
+        let needsAX = (item.provider == .antigravity || item.provider == .deepseek)
+        if needsAX && !SessionNavigator.shared.isAccessibilityTrusted() {
+            refreshAXTrustState(forceWriteSnapshot: true)
+            setAXPermissionHint(true)
+            SessionNavigator.shared.openSession(item)
+            // 保持面板展开（若原为紧凑播报点击则展开面板），方便用户直接看到「加入辅助功能」指引，绝不弹系统框
+            expand()
+            return
+        }
+        // 仅无原生已读回执的客户端在 .completedUnread 时写入本地已读，绝不压制原生客户端或 waitingInput
+        let isClaudeDesktopSession = (item.provider == .claude && item.rawId.hasPrefix("local_"))
+        if item.phase == .completedUnread && ((item.provider == .claude && !isClaudeDesktopSession) || item.provider == .deepseek) {
+            ViewReceiptStore.shared.markCardClicked(for: item)
+        }
+        SessionNavigator.shared.openSession(item)
+        if !isPinned {
+            collapse()
+        }
+        refreshNow()
+        for delay in [0.45, 1.1, 2.2] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.refreshNow()
+            }
+        }
+    }
+
+    func openFilterPage(for provider: SessionProviderKind) {
+        let sample = (statusFilter == .recent ? allRecentItems : items).first { $0.provider == provider }
+        SessionNavigator.shared.openFilterPage(for: provider, sampleItem: sample)
+        if !isPinned {
+            collapse()
+        }
+    }
+
+    func jumpToNextRunningSession() {
+        let running = runningItems
+        guard !running.isEmpty else {
+            expand()
+            return
+        }
+        let idx = jumpRunningCursor % running.count
+        jumpRunningCursor = (idx + 1) % running.count
+        let target = running[idx]
+        openSession(target)
+    }
+
+    func acknowledge(_ item: SessionItem) {
+        let ts = max(Date().timeIntervalSince1970, item.updatedAt.timeIntervalSince1970)
+        ViewReceiptStore.shared.markAcknowledged(key: item.key, at: ts)
+        if activeUpdateBanner?.item.key == item.key {
+            activeUpdateBanner = nil
+        }
+        refreshNow()
+    }
+
+    func acknowledgeAllUnread() {
+        let unread = items.filter { $0.phase == .completedUnread }
+        ViewReceiptStore.shared.markAllAcknowledged(items: unread)
+        activeUpdateBanner = nil
+        refreshNow()
+    }
+
+    private func handleNewlyCompletedNotification(_ item: SessionItem) {
+        guard preferences.sendSystemNotification else { return }
+        let center = UNUserNotificationCenter.current()
+        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            guard granted else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "\(item.provider.displayName) 任务已完成"
+            content.body = item.title
+            content.sound = .default
+            let req = UNNotificationRequest(identifier: "done-\(item.key)", content: content, trigger: nil)
+            center.add(req, withCompletionHandler: nil)
+        }
+    }
+
+    // MARK: - File Watchers & App Activation Observers
+
+    private func setupWorkspaceObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        let obs = nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshAXTrustState(forceWriteSnapshot: false, allowPrewarm: true)
+                self?.refreshNow()
+            }
+        }
+        workspaceObservers.append(obs)
+    }
+
+    private func setupFileWatchers() {
+        let paths = collector.allWatchPaths
+
+        for path in Set(paths) {
+            guard FileManager.default.fileExists(atPath: path) else { continue }
+            let fd = Darwin.open(path, O_EVTONLY)
+            guard fd >= 0 else { continue }
+            watchedFDs.append(fd)
+
+            let source = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: fd,
+                eventMask: [.write, .extend, .rename, .delete, .attrib],
+                queue: workerQueue
+            )
+            source.setEventHandler { [weak self] in
+                self?.scheduleDebouncedRefresh()
+            }
+            source.resume()
+            watchers.append(source)
+        }
+    }
+
+    nonisolated private func scheduleDebouncedRefresh() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.pendingDebounceWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.refreshNow()
+            }
+            self.pendingDebounceWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.50, execute: work)
+        }
+    }
+}
