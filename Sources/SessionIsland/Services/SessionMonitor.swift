@@ -43,6 +43,11 @@ final class CollectorCache: @unchecked Sendable {
         }
         return lastByProvider[provider] ?? []
     }
+    func cached(provider: SessionProviderKind) -> [SessionItem]? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastByProvider[provider]
+    }
 }
 
 struct SessionCollector: Sendable {
@@ -52,68 +57,83 @@ struct SessionCollector: Sendable {
     let deepseekProvider = DeepSeekProvider()
     let claudeProvider = ClaudeProvider()
 
-    var allWatchPaths: [String] {
-        antigravityProvider.watchPaths
-            + codexProvider.watchPaths
-            + grokBotProvider.watchPaths
-            + deepseekProvider.watchPaths
-            + claudeProvider.watchPaths
+    /// P2-1：各 Provider 声明的根目录（供 FileEventHub 递归监听）
+    var watchRootMappings: [(SessionProviderKind, String)] {
+        let home = NSHomeDirectory()
+        return [
+            (.antigravity, (home as NSString).appendingPathComponent(".gemini/antigravity")),
+            (.gpt, (home as NSString).appendingPathComponent(".codex")),
+            (.grokBot, (home as NSString).appendingPathComponent("Library/Application Support/Grok Bot/sand-client-persistence")),
+            (.deepseek, (home as NSString).appendingPathComponent(".dsh")),
+            (.claude, (home as NSString).appendingPathComponent(".claude/sessions")),
+            (.claude, (home as NSString).appendingPathComponent(".claude/projects")),
+            (.claude, (home as NSString).appendingPathComponent("Library/Application Support/Claude/claude-code-sessions")),
+            (.claude, (home as NSString).appendingPathComponent("Library/Application Support/Claude/local-agent-mode-sessions")),
+            (.claude, (home as NSString).appendingPathComponent("Library/Application Support/SessionIsland/claude-events"))
+        ]
     }
 
     func collectAll(
         frontmostBundleId: String?,
         preferences: AppPreferences,
         includeIdleHistory: Bool,
-        cache: CollectorCache? = nil
+        cache: CollectorCache? = nil,
+        dirtyProviders: Set<SessionProviderKind>? = nil
     ) -> [SessionItem] {
         var all: [SessionItem] = []
         let totalState = Obs.collectSignpost.beginInterval("collectAll")
         defer { Obs.collectSignpost.endInterval("collectAll", totalState) }
 
-        let sAgy = Obs.collectSignpost.beginInterval("provider", "antigravity")
-        let agy = antigravityProvider.collect(
-            frontmostBundleId: frontmostBundleId,
-            preferences: preferences,
-            includeIdleHistory: includeIdleHistory
-        )
-        Obs.collectSignpost.endInterval("provider", sAgy)
-        all.append(contentsOf: cache?.merge(provider: .antigravity, newItems: agy) ?? (agy ?? []))
+        func shouldCollect(_ kind: SessionProviderKind) -> Bool {
+            guard let dirtyProviders else { return true }
+            if dirtyProviders.contains(kind) { return true }
+            return cache?.cached(provider: kind) == nil
+        }
 
-        let sCodex = Obs.collectSignpost.beginInterval("provider", "gpt")
-        let codex = codexProvider.collect(
-            frontmostBundleId: frontmostBundleId,
-            preferences: preferences,
-            includeIdleHistory: includeIdleHistory
-        )
-        Obs.collectSignpost.endInterval("provider", sCodex)
-        all.append(contentsOf: cache?.merge(provider: .gpt, newItems: codex) ?? (codex ?? []))
+        if shouldCollect(.antigravity) {
+            let s = Obs.collectSignpost.beginInterval("provider", "antigravity")
+            let agy = antigravityProvider.collect(frontmostBundleId: frontmostBundleId, preferences: preferences, includeIdleHistory: includeIdleHistory)
+            Obs.collectSignpost.endInterval("provider", s)
+            all.append(contentsOf: cache?.merge(provider: .antigravity, newItems: agy) ?? (agy ?? []))
+        } else {
+            all.append(contentsOf: cache?.cached(provider: .antigravity) ?? [])
+        }
 
-        let sGrok = Obs.collectSignpost.beginInterval("provider", "grokBot")
-        let grok = grokBotProvider.collect(
-            frontmostBundleId: frontmostBundleId,
-            preferences: preferences,
-            includeIdleHistory: includeIdleHistory
-        )
-        Obs.collectSignpost.endInterval("provider", sGrok)
-        all.append(contentsOf: cache?.merge(provider: .grokBot, newItems: grok) ?? (grok ?? []))
+        if shouldCollect(.gpt) {
+            let s = Obs.collectSignpost.beginInterval("provider", "gpt")
+            let codex = codexProvider.collect(frontmostBundleId: frontmostBundleId, preferences: preferences, includeIdleHistory: includeIdleHistory)
+            Obs.collectSignpost.endInterval("provider", s)
+            all.append(contentsOf: cache?.merge(provider: .gpt, newItems: codex) ?? (codex ?? []))
+        } else {
+            all.append(contentsOf: cache?.cached(provider: .gpt) ?? [])
+        }
 
-        let sDsh = Obs.collectSignpost.beginInterval("provider", "deepseek")
-        let dsh = deepseekProvider.collect(
-            frontmostBundleId: frontmostBundleId,
-            preferences: preferences,
-            includeIdleHistory: includeIdleHistory
-        )
-        Obs.collectSignpost.endInterval("provider", sDsh)
-        all.append(contentsOf: cache?.merge(provider: .deepseek, newItems: dsh) ?? (dsh ?? []))
+        if shouldCollect(.grokBot) {
+            let s = Obs.collectSignpost.beginInterval("provider", "grokBot")
+            let grok = grokBotProvider.collect(frontmostBundleId: frontmostBundleId, preferences: preferences, includeIdleHistory: includeIdleHistory)
+            Obs.collectSignpost.endInterval("provider", s)
+            all.append(contentsOf: cache?.merge(provider: .grokBot, newItems: grok) ?? (grok ?? []))
+        } else {
+            all.append(contentsOf: cache?.cached(provider: .grokBot) ?? [])
+        }
 
-        let sClaude = Obs.collectSignpost.beginInterval("provider", "claude")
-        let claude = claudeProvider.collect(
-            frontmostBundleId: frontmostBundleId,
-            preferences: preferences,
-            includeIdleHistory: includeIdleHistory
-        )
-        Obs.collectSignpost.endInterval("provider", sClaude)
-        all.append(contentsOf: cache?.merge(provider: .claude, newItems: claude) ?? (claude ?? []))
+        if shouldCollect(.deepseek) {
+            let s = Obs.collectSignpost.beginInterval("provider", "deepseek")
+            let dsh = deepseekProvider.collect(frontmostBundleId: frontmostBundleId, preferences: preferences, includeIdleHistory: includeIdleHistory)
+            Obs.collectSignpost.endInterval("provider", s)
+            all.append(contentsOf: cache?.merge(provider: .deepseek, newItems: dsh) ?? (dsh ?? []))
+        } else {
+            all.append(contentsOf: cache?.cached(provider: .deepseek) ?? [])
+        }
+
+        if shouldCollect(.claude) {
+            let s = Obs.collectSignpost.beginInterval("provider", "claude")
+            let claude = claudeProvider.collect(frontmostBundleId: frontmostBundleId, preferences: preferences, includeIdleHistory: includeIdleHistory)
+            Obs.collectSignpost.endInterval("provider", s)
+            all.append(contentsOf: cache?.merge(provider: .claude, newItems: claude) ?? (claude ?? []))
+        } else {
+            all.append(contentsOf: cache?.cached(provider: .claude) ?? [])
+        }
 
         return all
     }
@@ -173,9 +193,9 @@ final class SessionMonitor: ObservableObject {
     private var bannerDismissTask: Task<Void, Never>?
     private var hoverExpandTask: Task<Void, Never>?
     private var hoverCollapseTask: Task<Void, Never>?
-    private var watchers: [DispatchSourceFileSystemObject] = []
-    private var watchedFDs: [Int32] = []
-    private var pendingDebounceWork: DispatchWorkItem?
+    private var fileEventHub: FileEventHub?
+    private var queuedDirtyProviders: Set<SessionProviderKind> = []
+    private var queuedFullRefresh = false
     private var isScanning = false
     private var jumpRunningCursor = 0
     private var workspaceObservers: [NSObjectProtocol] = []
@@ -246,8 +266,9 @@ final class SessionMonitor: ObservableObject {
         setupFileWatchers()
         setupWorkspaceObservers()
 
+        // P2-1：事件驱动为主，兜底轮询降至 15s
         pollTimer?.invalidate()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshNow()
             }
@@ -264,10 +285,8 @@ final class SessionMonitor: ObservableObject {
     func stop() {
         pollTimer?.invalidate()
         pollTimer = nil
-        for source in watchers { source.cancel() }
-        watchers.removeAll()
-        for fd in watchedFDs { Darwin.close(fd) }
-        watchedFDs.removeAll()
+        fileEventHub?.stop()
+        fileEventHub = nil
         for obs in workspaceObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
@@ -341,14 +360,22 @@ final class SessionMonitor: ObservableObject {
         }
     }
 
-    func refreshNow(includeHistoryOverride: Bool? = nil) {
+    func refreshNow(includeHistoryOverride: Bool? = nil, dirtyProviders: Set<SessionProviderKind>? = nil) {
         refreshAXTrustState()
-        guard !isScanning else { return }
+        if isScanning {
+            if let dirtyProviders {
+                queuedDirtyProviders.formUnion(dirtyProviders)
+            } else {
+                queuedFullRefresh = true
+            }
+            return
+        }
         isScanning = true
 
         // C5：面板收起且不在「最近」页时跳过全部历史计算；仅首次启动或展开在「最近」页时补算
         let includeIdleHistory = includeHistoryOverride
             ?? (!hasLoadedInitialRecent || (presentationMode == .expanded && statusFilter == .recent))
+        let effectiveDirty: Set<SessionProviderKind>? = includeIdleHistory ? nil : dirtyProviders
         let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let prefs = preferences
         let localCollector = collector
@@ -360,7 +387,8 @@ final class SessionMonitor: ObservableObject {
                 frontmostBundleId: frontBundle,
                 preferences: prefs,
                 includeIdleHistory: includeIdleHistory,
-                cache: cache
+                cache: cache,
+                dirtyProviders: effectiveDirty
             )
             let attentionOnly = collected
                 .filter { $0.phase.isActionable }
@@ -399,6 +427,17 @@ final class SessionMonitor: ObservableObject {
                 self.detectPillUpdates(from: attentionOnly)
                 if let firstDone = newlyCompleted.first {
                     self.handleNewlyCompletedNotification(firstDone)
+                }
+
+                // 若扫描期间有 FSEvents 新脏事件，立刻补采
+                if self.queuedFullRefresh {
+                    self.queuedFullRefresh = false
+                    self.queuedDirtyProviders.removeAll()
+                    self.refreshNow()
+                } else if !self.queuedDirtyProviders.isEmpty {
+                    let nextDirty = self.queuedDirtyProviders
+                    self.queuedDirtyProviders.removeAll()
+                    self.refreshNow(dirtyProviders: nextDirty)
                 }
             }
         }
@@ -675,36 +714,17 @@ final class SessionMonitor: ObservableObject {
     }
 
     private func setupFileWatchers() {
-        let paths = collector.allWatchPaths
+        fileEventHub?.stop()
+        // 确保 claude-events 目录存在，以便 FSEvents 直接监听
+        let eventsDir = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/SessionIsland/claude-events")
+        try? FileManager.default.createDirectory(atPath: eventsDir, withIntermediateDirectories: true)
 
-        for path in Set(paths) {
-            guard FileManager.default.fileExists(atPath: path) else { continue }
-            let fd = Darwin.open(path, O_EVTONLY)
-            guard fd >= 0 else { continue }
-            watchedFDs.append(fd)
-
-            let source = DispatchSource.makeFileSystemObjectSource(
-                fileDescriptor: fd,
-                eventMask: [.write, .extend, .rename, .delete, .attrib],
-                queue: workerQueue
-            )
-            source.setEventHandler { [weak self] in
-                self?.scheduleDebouncedRefresh()
+        let hub = FileEventHub(roots: collector.watchRootMappings) { [weak self] dirty in
+            DispatchQueue.main.async {
+                self?.refreshNow(dirtyProviders: dirty)
             }
-            source.resume()
-            watchers.append(source)
         }
-    }
-
-    nonisolated private func scheduleDebouncedRefresh() {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.pendingDebounceWork?.cancel()
-            let work = DispatchWorkItem { [weak self] in
-                self?.refreshNow()
-            }
-            self.pendingDebounceWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.50, execute: work)
-        }
+        hub.start()
+        fileEventHub = hub
     }
 }

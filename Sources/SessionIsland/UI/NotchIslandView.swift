@@ -525,7 +525,7 @@ struct ExpandedIslandContentView: View {
 
     private var footerBar: some View {
         HStack {
-            Text("每 2s 同步 · \(formattedTime(monitor.lastUpdated))")
+            Text("实时同步 · \(formattedTime(monitor.lastUpdated))")
                 .font(.system(size: 9.5))
                 .foregroundStyle(.white.opacity(0.42))
 

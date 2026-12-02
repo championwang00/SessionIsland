@@ -8,6 +8,8 @@ enum ProcessFDScanner {
     private static let lock = NSLock()
     private static var pidCache: [String: (pids: [pid_t], at: TimeInterval)] = [:]
     private static let pidCacheTTL: TimeInterval = 5.0
+    private static var openFilesCache: [String: (paths: Set<String>, at: TimeInterval)] = [:]
+    private static let openFilesCacheTTL: TimeInterval = 2.0
 
     // libproc 常量（Swift 中宏不一定可见，按 <sys/proc_info.h> 定义）
     private static let kPROC_PIDLISTFDS: Int32 = 1
@@ -100,23 +102,41 @@ enum ProcessFDScanner {
         return paths
     }
 
-    /// 某 App（含其子进程）当前打开的、位于 directory 下且以 suffix 结尾的文件路径集合
+    /// 某 App（含其子进程）当前打开的、位于 directory 下且以 suffix 结尾的文件路径集合（2s 短缓存防高频重复扫 FD 表）
     static func openFiles(
         bundleIdentifier: String,
         fallbackAppPath: String,
         underDirectory directory: String,
         suffix: String
     ) -> Set<String> {
+        let cacheKey = "\(bundleIdentifier)|\(directory)|\(suffix)"
+        let now = Date().timeIntervalSince1970
+        lock.lock()
+        if let hit = openFilesCache[cacheKey], now - hit.at < openFilesCacheTTL {
+            lock.unlock()
+            return hit.paths
+        }
+        lock.unlock()
+
         let prefixes = appBundlePrefixes(bundleIdentifier: bundleIdentifier, fallbackPath: fallbackAppPath)
         let targets = pids(executablePathPrefixes: prefixes)
-        guard !targets.isEmpty else { return [] }
+        guard !targets.isEmpty else {
+            lock.lock()
+            openFilesCache[cacheKey] = ([], now)
+            lock.unlock()
+            return []
+        }
         let dirPrefix = directory.hasSuffix("/") ? directory : directory + "/"
         // 内核返回的路径可能带 /private 前缀或经过符号链接解析
         let realDir = (directory as NSString).resolvingSymlinksInPath
         let realPrefix = realDir.hasSuffix("/") ? realDir : realDir + "/"
-        return openVnodePaths(pids: targets) { path in
+        let found = openVnodePaths(pids: targets) { path in
             path.hasSuffix(suffix) && (path.hasPrefix(dirPrefix) || path.hasPrefix(realPrefix))
         }
+        lock.lock()
+        openFilesCache[cacheKey] = (found, now)
+        lock.unlock()
+        return found
     }
 
     // MARK: - BSD 进程信息（PID 复用防护 / ppid 链）

@@ -1,3 +1,5 @@
+import AppKit
+import QuartzCore
 import SwiftUI
 
 /// 统一连续可插值液态灵动岛几何形状：
@@ -174,43 +176,137 @@ struct NotchShape: InsettableShape {
     }
 }
 
-/// C6：脉冲呼吸指示器（CoreAnimation repeatForever 驱动，零 24fps TimelineView 重绘、零动态 .shadow 离屏渲染）
+/// C6 终极版：真正卸载到 WindowServer GPU 合成层的 CoreAnimation 脉冲呼吸点（CALayer + CABasicAnimation）。
+/// 彻底避免 SwiftUI `.repeatForever` 触发 NSHostingView 每帧 CPU ViewGraph layout，主进程动画 CPU 消耗 ≈ 0%。
 struct PulseDotView: View {
     let color: Color
     let isPulsing: Bool
     var size: CGFloat = 7
 
-    @State private var pulsingPhase = false
-
     var body: some View {
-        if isPulsing {
-            ZStack {
-                // 静态柔和光晕外圈（仅做 GPU transform/opacity 插值，无离屏 shadow）
-                Circle()
-                    .fill(color.opacity(0.32))
-                    .frame(width: size * 2.2, height: size * 2.2)
-                    .scaleEffect(pulsingPhase ? 1.24 : 0.72)
-                    .opacity(pulsingPhase ? 0.25 : 0.90)
+        let box = isPulsing ? size * 2.2 : size * 1.6
+        CAPulseDotRepresentable(nsColor: NSColor(color), isPulsing: isPulsing, dotSize: size)
+            .frame(width: box, height: box)
+    }
+}
 
-                Circle()
-                    .fill(color)
-                    .frame(width: size, height: size)
-                    .scaleEffect(pulsingPhase ? 1.06 : 0.88)
-                    .opacity(pulsingPhase ? 1.0 : 0.62)
+private struct CAPulseDotRepresentable: NSViewRepresentable {
+    let nsColor: NSColor
+    let isPulsing: Bool
+    let dotSize: CGFloat
+
+    func makeNSView(context: Context) -> CAPulseDotNSView {
+        let v = CAPulseDotNSView()
+        v.configure(color: nsColor, isPulsing: isPulsing, dotSize: dotSize)
+        return v
+    }
+
+    func updateNSView(_ nsView: CAPulseDotNSView, context: Context) {
+        nsView.configure(color: nsColor, isPulsing: isPulsing, dotSize: dotSize)
+    }
+}
+
+private final class CAPulseDotNSView: NSView {
+    private let haloLayer = CALayer()
+    private let coreLayer = CALayer()
+    private var currentIsPulsing: Bool = false
+    private var currentDotSize: CGFloat = 7
+    private var currentCGColor: CGColor?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.masksToBounds = false
+        layer?.addSublayer(haloLayer)
+        layer?.addSublayer(coreLayer)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let haloDiam = currentDotSize * 2.2
+        haloLayer.bounds = CGRect(x: 0, y: 0, width: haloDiam, height: haloDiam)
+        haloLayer.position = center
+        haloLayer.cornerRadius = haloDiam * 0.5
+
+        coreLayer.bounds = CGRect(x: 0, y: 0, width: currentDotSize, height: currentDotSize)
+        coreLayer.position = center
+        coreLayer.cornerRadius = currentDotSize * 0.5
+        CATransaction.commit()
+    }
+
+    func configure(color: NSColor, isPulsing: Bool, dotSize: CGFloat) {
+        let cg = color.cgColor
+        let changedColor = (currentCGColor == nil || currentCGColor! != cg)
+        let changedSize = abs(currentDotSize - dotSize) > 0.01
+        let changedPulsing = (currentIsPulsing != isPulsing)
+
+        guard changedColor || changedSize || changedPulsing || (isPulsing && haloLayer.animation(forKey: "pulse") == nil) else {
+            return
+        }
+
+        currentCGColor = cg
+        currentDotSize = dotSize
+        currentIsPulsing = isPulsing
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        haloLayer.backgroundColor = color.withAlphaComponent(0.32).cgColor
+        coreLayer.backgroundColor = cg
+        haloLayer.isHidden = !isPulsing
+        CATransaction.commit()
+
+        if changedSize {
+            needsLayout = true
+            layoutSubtreeIfNeeded()
+        }
+
+        if isPulsing {
+            if haloLayer.animation(forKey: "pulse") == nil {
+                let haloScale = CABasicAnimation(keyPath: "transform.scale")
+                haloScale.fromValue = 0.72
+                haloScale.toValue = 1.24
+
+                let haloOpacity = CABasicAnimation(keyPath: "opacity")
+                haloOpacity.fromValue = 0.90
+                haloOpacity.toValue = 0.22
+
+                let haloGroup = CAAnimationGroup()
+                haloGroup.animations = [haloScale, haloOpacity]
+                haloGroup.duration = 0.9
+                haloGroup.autoreverses = true
+                haloGroup.repeatCount = .infinity
+                haloGroup.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                haloGroup.isRemovedOnCompletion = false
+                haloLayer.add(haloGroup, forKey: "pulse")
             }
-            .frame(width: size * 2.2, height: size * 2.2)
-            .animation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true), value: pulsingPhase)
-            .onAppear {
-                pulsingPhase = true
-            }
-            .onDisappear {
-                pulsingPhase = false
+            if coreLayer.animation(forKey: "pulse") == nil {
+                let coreScale = CABasicAnimation(keyPath: "transform.scale")
+                coreScale.fromValue = 0.88
+                coreScale.toValue = 1.06
+
+                let coreOpacity = CABasicAnimation(keyPath: "opacity")
+                coreOpacity.fromValue = 0.62
+                coreOpacity.toValue = 1.0
+
+                let coreGroup = CAAnimationGroup()
+                coreGroup.animations = [coreScale, coreOpacity]
+                coreGroup.duration = 0.9
+                coreGroup.autoreverses = true
+                coreGroup.repeatCount = .infinity
+                coreGroup.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                coreGroup.isRemovedOnCompletion = false
+                coreLayer.add(coreGroup, forKey: "pulse")
             }
         } else {
-            Circle()
-                .fill(color)
-                .frame(width: size, height: size)
-                .frame(width: size * 1.6, height: size * 1.6)
+            haloLayer.removeAnimation(forKey: "pulse")
+            coreLayer.removeAnimation(forKey: "pulse")
         }
     }
 }
