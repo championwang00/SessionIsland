@@ -466,51 +466,55 @@ struct AntigravityProvider {
         var markedAsUnread: Bool = false
     }
 
+    private static let annotationCache = StatFileCache<AnnotationInfo>(maxEntries: 800)
+
     private func parseAnnotation(conversationId: String) -> AnnotationInfo {
         let path = (annotationsDir as NSString).appendingPathComponent("\(conversationId).pbtxt")
-        guard let content = try? String(contentsOfFile: path, encoding: .utf8) else {
-            return AnnotationInfo()
-        }
+        return Self.annotationCache.getOrParse(path: path) {
+            guard let content = try? String(contentsOfFile: path, encoding: .utf8) else {
+                return nil
+            }
 
-        var info = AnnotationInfo()
+            var info = AnnotationInfo()
 
-        if content.contains("archived:true") || content.contains("archived: true") {
-            info.archived = true
-        }
-        if content.contains("marked_as_unread:true") || content.contains("marked_as_unread: true") {
-            info.markedAsUnread = true
-        }
+            if content.contains("archived:true") || content.contains("archived: true") {
+                info.archived = true
+            }
+            if content.contains("marked_as_unread:true") || content.contains("marked_as_unread: true") {
+                info.markedAsUnread = true
+            }
 
-        if let titleRange = content.range(of: #"title:\s*"([^"]*)""#, options: .regularExpression) {
-            let matched = String(content[titleRange])
-            if let firstQuote = matched.firstIndex(of: "\""),
-               let lastQuote = matched.lastIndex(of: "\""),
-               firstQuote < lastQuote {
-                let inner = String(matched[matched.index(after: firstQuote)..<lastQuote])
-                if !inner.isEmpty {
-                    info.title = inner
+            if let titleRange = content.range(of: #"title:\s*"([^"]*)""#, options: .regularExpression) {
+                let matched = String(content[titleRange])
+                if let firstQuote = matched.firstIndex(of: "\""),
+                   let lastQuote = matched.lastIndex(of: "\""),
+                   firstQuote < lastQuote {
+                    let inner = String(matched[matched.index(after: firstQuote)..<lastQuote])
+                    if !inner.isEmpty {
+                        info.title = inner
+                    }
                 }
             }
-        }
 
-        if let viewRange = content.range(
-            of: #"last_user_view_time:\s*\{\s*seconds:\s*(\d+)(?:\s+nanos:\s*(\d+))?\s*\}"#,
-            options: .regularExpression
-        ) {
-            let matched = String(content[viewRange])
-            let numbers = matched
-                .components(separatedBy: CharacterSet.decimalDigits.inverted)
-                .filter { !$0.isEmpty }
-            if let secStr = numbers.first, let sec = Double(secStr) {
-                var total = sec
-                if numbers.count >= 2, let nanos = Double(numbers[1]) {
-                    total += nanos / 1_000_000_000.0
+            if let viewRange = content.range(
+                of: #"last_user_view_time:\s*\{\s*seconds:\s*(\d+)(?:\s+nanos:\s*(\d+))?\s*\}"#,
+                options: .regularExpression
+            ) {
+                let matched = String(content[viewRange])
+                let numbers = matched
+                    .components(separatedBy: CharacterSet.decimalDigits.inverted)
+                    .filter { !$0.isEmpty }
+                if let secStr = numbers.first, let sec = Double(secStr) {
+                    var total = sec
+                    if numbers.count >= 2, let nanos = Double(numbers[1]) {
+                        total += nanos / 1_000_000_000.0
+                    }
+                    info.lastViewSeconds = total
                 }
-                info.lastViewSeconds = total
             }
-        }
 
-        return info
+            return info
+        } ?? AnnotationInfo()
     }
 
     private func parseFirstWorkspacePath(_ raw: String?) -> String? {

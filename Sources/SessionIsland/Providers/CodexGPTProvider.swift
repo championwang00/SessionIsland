@@ -248,7 +248,7 @@ struct CodexGPTProvider {
             )
         }
 
-        for (threadId, inbox) in unreadInboxByThread where !mergedByKey.keys.contains(where: { $0.hasSuffix(":\(threadId)") }) {
+        for (threadId, inbox) in unreadInboxByThread where mergedByKey["gpt:\(threadId)"] == nil {
             if hiddenOrArchivedIds.contains(threadId) { continue }
             let key = "gpt:\(threadId)"
 

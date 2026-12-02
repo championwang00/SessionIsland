@@ -215,7 +215,7 @@ final class DraggableIslandPanel: NSPanel {
 }
 
 @MainActor
-final class IslandWindowController {
+final class IslandWindowController: NSObject, NSMenuDelegate {
     static let shared = IslandWindowController()
 
     private let expandedWidth: CGFloat = 412
@@ -230,6 +230,8 @@ final class IslandWindowController {
     private var panel: DraggableIslandPanel?
     private var hostingView: FirstMouseHostingView<IslandRootView>?
     private var statusItem: NSStatusItem?
+    private var statusMenu: NSMenu?
+    private var lastStatusTitle: String = ""
 
     private var monitor: SessionMonitor?
     private var motionState: IslandMotionState?
@@ -237,9 +239,9 @@ final class IslandWindowController {
     private var cancellables = Set<AnyCancellable>()
 
     private var globalMouseMoveMonitor: Any?
-    private var localMouseMoveMonitor: Any?
     private var globalClickMonitor: Any?
     private var screenObserver: NSObjectProtocol?
+    private var cachedScreens: [NSScreen] = []
 
     private var isDragging = false
     private var isMagneticallySnapped = false
@@ -249,6 +251,7 @@ final class IslandWindowController {
     private var lastExpandedAt: Date = .distantPast
     private var lastDragEndedAt: Date = .distantPast
     private var lastCompactFrame: NSRect = .zero
+    private var lastExpandedSafeZone: NSRect = .zero
     private var enterHoverStart: Date?
     private var exitHoverStart: Date?
 
@@ -260,10 +263,13 @@ final class IslandWindowController {
     private var dragTightenTask: Task<Void, Never>?
     private var squishRecoveryTask: Task<Void, Never>?
 
-    private init() {}
+    private override init() {
+        super.init()
+    }
 
     func setup(monitor: SessionMonitor) {
         self.monitor = monitor
+        self.cachedScreens = NSScreen.screens
         let initialSize = targetSize(for: monitor)
         let motion = IslandMotionState(
             dockProgress: preferences.isFlushWithScreenTop ? 1.0 : 0.0,
@@ -291,7 +297,6 @@ final class IslandWindowController {
         squishRecoveryTask?.cancel()
 
         if let m = globalMouseMoveMonitor { NSEvent.removeMonitor(m); globalMouseMoveMonitor = nil }
-        if let m = localMouseMoveMonitor { NSEvent.removeMonitor(m); localMouseMoveMonitor = nil }
         if let m = globalClickMonitor { NSEvent.removeMonitor(m); globalClickMonitor = nil }
         if let o = screenObserver { NotificationCenter.default.removeObserver(o); screenObserver = nil }
         if let s = statusItem { NSStatusBar.system.removeStatusItem(s); statusItem = nil }
@@ -319,7 +324,6 @@ final class IslandWindowController {
             }
         }
         applyStrictPanelFrame()
-        rebuildStatusMenu()
     }
 
     // MARK: - 独立灵动岛窗口管理
@@ -359,7 +363,7 @@ final class IslandWindowController {
             self?.snapAndSavePosition(from: finalStageFrame)
         }
 
-        let rootView = IslandRootView(monitor: monitor, motionState: motionState)
+        let rootView = IslandRootView(monitor: monitor, motionState: motionState, summary: monitor.summaryState)
         let hosting = FirstMouseHostingView(rootView: rootView)
         hosting.frame = NSRect(origin: .zero, size: initialFrame.size)
         hosting.autoresizingMask = [.width, .height]
@@ -816,17 +820,26 @@ final class IslandWindowController {
         }
     }
 
+    private func activeScreens() -> [NSScreen] {
+        if cachedScreens.isEmpty {
+            cachedScreens = NSScreen.screens
+        }
+        return cachedScreens
+    }
+
     private func preferredDefaultScreen() -> NSScreen {
-        NSScreen.screens.first(where: { $0.frame.origin == .zero })
+        let screens = activeScreens()
+        return screens.first(where: { $0.frame.origin == .zero })
             ?? NSScreen.main
-            ?? NSScreen.screens[0]
+            ?? screens[0]
     }
 
     private func screenContaining(point: NSPoint) -> NSScreen? {
-        if let hit = NSScreen.screens.first(where: { $0.frame.contains(point) }) {
+        let screens = activeScreens()
+        if let hit = screens.first(where: { $0.frame.contains(point) }) {
             return hit
         }
-        return NSScreen.screens.min {
+        return screens.min {
             hypot($0.frame.midX - point.x, $0.frame.midY - point.y)
                 < hypot($1.frame.midX - point.x, $1.frame.midY - point.y)
         }
@@ -849,16 +862,11 @@ final class IslandWindowController {
     }
 
     private func setupGlobalHoverAndClickMonitors() {
+        // C7：只保留全局监视器（面板外）+ HostingView NSTrackingArea（面板内），彻底去除冗余 localMouseMoveMonitor
         globalMouseMoveMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.evaluateMouseHover()
             }
-        }
-        localMouseMoveMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { [weak self] event in
-            MainActor.assumeIsolated {
-                self?.evaluateMouseHover()
-            }
-            return event
         }
 
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
@@ -869,6 +877,7 @@ final class IslandWindowController {
                 let mouse = NSEvent.mouseLocation
                 let strictExpanded = self.computeTargetFrame(monitor: monitor)
                 let safeZone = strictExpanded.union(self.lastCompactFrame)
+                self.lastExpandedSafeZone = safeZone
                 if !self.isPointInRectInclusive(mouse, safeZone, padX: 2, padBottom: 2, padTop: 5) {
                     monitor.collapse()
                 }
@@ -881,8 +890,8 @@ final class IslandWindowController {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
+                self?.cachedScreens = NSScreen.screens
                 self?.applyStrictPanelFrame()
-                self?.rebuildStatusMenu()
             }
         }
     }
@@ -953,8 +962,15 @@ final class IslandWindowController {
                 hoverCollapseWorkItem = nil
                 return
             }
+            // C7：展开态远离安全区短路 —— 已排定时收起且鼠标仍在安全区外时直接返回，避免每次 mouseMoved 重算屏幕几何
+            if exitHoverStart != nil,
+               !lastExpandedSafeZone.isEmpty,
+               !isPointInRectInclusive(mouse, lastExpandedSafeZone, padX: 8.0, padBottom: 8.0, padTop: 10.0) {
+                return
+            }
             let strictExpanded = computeTargetFrame(monitor: monitor)
             let safeZone = strictExpanded.union(lastCompactFrame)
+            lastExpandedSafeZone = safeZone
             let inside = isPointInRectInclusive(mouse, safeZone, padX: 8.0, padBottom: 8.0, padTop: 10.0)
             if inside {
                 exitHoverStart = nil
@@ -970,6 +986,7 @@ final class IslandWindowController {
                             guard monitor.presentationMode == .expanded, !monitor.isPinned, !monitor.showSettings else { return }
                             let currentMouse = NSEvent.mouseLocation
                             let currentSafe = self.computeTargetFrame(monitor: monitor).union(self.lastCompactFrame)
+                            self.lastExpandedSafeZone = currentSafe
                             if !self.isPointInRectInclusive(currentMouse, currentSafe, padX: 8.0, padBottom: 8.0, padTop: 10.0) {
                                 self.exitHoverStart = nil
                                 monitor.collapse()
@@ -983,28 +1000,37 @@ final class IslandWindowController {
         }
     }
 
-    // MARK: - 右侧标准 22pt 原生状态栏图标（纯系统 NSMenu 控制与切屏）
+    // MARK: - 右侧标准 22pt 原生状态栏图标（C8：NSMenuDelegate.menuNeedsUpdate 懒构建）
 
     private func setupStandardStatusMenuItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem = item
+        if let button = item.button {
+            let img = NSImage(systemSymbolName: "capsule.tophalf.filled", accessibilityDescription: "Session 灵动岛")
+            img?.isTemplate = true
+            button.image = img
+        }
+        let menu = NSMenu()
+        menu.delegate = self
+        statusMenu = menu
+        item.menu = menu
         updateStatusItemIcon()
-        rebuildStatusMenu()
     }
 
     private func updateStatusItemIcon() {
         guard let button = statusItem?.button, let monitor else { return }
-        let img = NSImage(systemSymbolName: "capsule.tophalf.filled", accessibilityDescription: "Session 灵动岛")
-        img?.isTemplate = true
-        button.image = img
         let running = monitor.runningCount + monitor.waitingInputCount
         let unread = monitor.unreadCount
-        button.title = (running + unread > 0) ? " \(running)/\(unread)" : ""
+        let nextTitle = (running + unread > 0) ? " \(running)/\(unread)" : ""
+        if nextTitle != lastStatusTitle {
+            lastStatusTitle = nextTitle
+            button.title = nextTitle
+        }
     }
 
-    private func rebuildStatusMenu() {
-        guard let monitor else { return }
-        let menu = NSMenu()
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === statusMenu, let monitor else { return }
+        menu.removeAllItems()
 
         let toggleItem = NSMenuItem(
             title: monitor.presentationMode == .expanded ? "收起灵动岛" : "展开灵动岛",
@@ -1027,7 +1053,7 @@ final class IslandWindowController {
         menu.addItem(NSMenuItem.separator())
 
         let screenSubmenu = NSMenu()
-        for (idx, screen) in NSScreen.screens.enumerated() {
+        for (idx, screen) in activeScreens().enumerated() {
             let label = "移至屏幕 \(idx + 1)：\(screen.localizedName)"
             let sItem = NSMenuItem(title: label, action: #selector(onMenuMoveToScreen(_:)), keyEquivalent: "")
             sItem.representedObject = idx
@@ -1051,8 +1077,6 @@ final class IslandWindowController {
         let quitItem = NSMenuItem(title: "退出 Session 灵动岛", action: #selector(onMenuQuit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
-
-        statusItem?.menu = menu
     }
 
     @objc private func onMenuToggle() {
@@ -1069,9 +1093,10 @@ final class IslandWindowController {
     }
 
     @objc private func onMenuMoveToScreen(_ sender: NSMenuItem) {
+        let screens = activeScreens()
         guard let idx = sender.representedObject as? Int,
-              idx >= 0, idx < NSScreen.screens.count else { return }
-        moveToScreen(NSScreen.screens[idx])
+              idx >= 0, idx < screens.count else { return }
+        moveToScreen(screens[idx])
     }
 
     @objc private func onMenuRefresh() {
@@ -1092,7 +1117,7 @@ final class IslandWindowController {
 
     private func observeStateChanges(monitor: SessionMonitor) {
         monitor.$presentationMode
-            .receive(on: RunLoop.main)
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] mode in
                 guard let self else { return }
                 let prev = self.lastPresentationMode
@@ -1101,12 +1126,11 @@ final class IslandWindowController {
                     self.lastExpandedAt = Date()
                 }
                 self.syncStageAndPanel(previousMode: prev)
-                self.rebuildStatusMenu()
             }
             .store(in: &cancellables)
 
         monitor.$showSettings
-            .receive(on: RunLoop.main)
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self else { return }
                 self.syncStageAndPanel(previousMode: self.lastPresentationMode)
@@ -1114,12 +1138,11 @@ final class IslandWindowController {
             .store(in: &cancellables)
 
         Publishers.CombineLatest(monitor.$activeUpdateBanner, monitor.$items)
-            .receive(on: RunLoop.main)
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _, _ in
                 guard let self else { return }
                 self.syncStageAndPanel(previousMode: self.lastPresentationMode)
                 self.updateStatusItemIcon()
-                self.rebuildStatusMenu()
             }
             .store(in: &cancellables)
     }

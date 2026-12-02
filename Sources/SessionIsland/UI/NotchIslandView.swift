@@ -3,9 +3,11 @@ import SwiftUI
 
 /// 统一液态灵动岛根视图：单一液态黑盒外壳，配合 `IslandMotionState` 实现
 /// 贴顶水滴 <-> 自由圆角矩形连续变形、顶部吸合果冻拍击，以及紧凑 <-> 展开高帧率液态过渡
+/// C8：根视图仅订阅 `motionState` 与轻量 `summary`，不再订阅整个 `SessionMonitor`（`lastUpdated` 等变化零重算外壳）
 struct IslandRootView: View {
-    @ObservedObject var monitor: SessionMonitor
+    let monitor: SessionMonitor
     @ObservedObject var motionState: IslandMotionState
+    @ObservedObject var summary: IslandSummaryState
 
     var body: some View {
         let isExpanded = motionState.isContentExpanded
@@ -33,7 +35,7 @@ struct IslandRootView: View {
             .frame(width: motionState.stageSize.width, height: motionState.stageSize.height)
             .overlay(alignment: .top) {
                 if !isExpanded || motionState.isTransitioning {
-                    CompactNotchContentView(monitor: monitor, dockProgress: dock)
+                    CompactNotchContentView(summary: summary, dockProgress: dock)
                         .frame(
                             width: motionState.stageSize.width,
                             height: min(32, motionState.stageSize.height)
@@ -65,7 +67,7 @@ struct IslandRootView: View {
     }
 
     private func borderColor(isExpanded: Bool) -> Color {
-        if !isExpanded, let banner = monitor.activeUpdateBanner {
+        if !isExpanded, let banner = summary.activeUpdateBanner {
             return banner.item.provider.accentColor.opacity(0.55)
         }
         if motionState.isDragging {
@@ -75,18 +77,18 @@ struct IslandRootView: View {
     }
 }
 
-/// 1. 紧凑态灵动岛内容（平时紧凑计数；哪条 Session 有更新就变长播报哪条；按住可跨屏拖动，单击必展开）
+/// 1. 紧凑态灵动岛内容（仅订阅轻量 `IslandSummaryState`，避免列表/时间更新引发紧凑态重建）
 struct CompactNotchContentView: View {
-    @ObservedObject var monitor: SessionMonitor
+    @ObservedObject var summary: IslandSummaryState
     let dockProgress: CGFloat
 
     var body: some View {
-        let running = monitor.runningCount
-        let pending = monitor.waitingInputCount + monitor.unreadCount
-        let hasRunningOrWaiting = (running + monitor.waitingInputCount) > 0
+        let running = summary.runningCount
+        let pending = summary.waitingInputCount + summary.unreadCount
+        let hasRunningOrWaiting = (running + summary.waitingInputCount) > 0
 
         HStack(spacing: 6) {
-            if let banner = monitor.activeUpdateBanner {
+            if let banner = summary.activeUpdateBanner {
                 ProviderAppIconView(provider: banner.item.provider, size: 17)
 
                 Text(banner.item.title)
@@ -105,7 +107,7 @@ struct CompactNotchContentView: View {
                     .lineLimit(1)
                     .fixedSize()
             } else {
-                if monitor.waitingInputCount > 0 {
+                if summary.waitingInputCount > 0 {
                     PulseDotView(color: SessionPhase.waitingInput.badgeColor, isPulsing: true, size: 6)
                 } else if running > 0 {
                     PulseDotView(color: SessionPhase.running.badgeColor, isPulsing: true, size: 6)
@@ -166,7 +168,7 @@ struct CompactNotchContentView: View {
         }
         .padding(.horizontal, 11 + 3 * dockProgress)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: monitor.activeUpdateBanner)
+        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: summary.activeUpdateBanner)
     }
 }
 
@@ -551,9 +553,13 @@ struct ExpandedIslandContentView: View {
         }
     }
 
-    private func formattedTime(_ date: Date) -> String {
+    private static let footerTimeFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
-        return f.string(from: date)
+        return f
+    }()
+
+    private func formattedTime(_ date: Date) -> String {
+        Self.footerTimeFormatter.string(from: date)
     }
 }

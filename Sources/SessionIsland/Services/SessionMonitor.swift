@@ -15,6 +15,21 @@ struct PillUpdateBanner: Equatable {
     let statusSummary: String
 }
 
+/// C8：独立轻量汇总模型，仅在计数或横幅变化时发送通知，避免 `lastUpdated` / `allRecentItems` 触发根外壳重算
+@MainActor
+final class IslandSummaryState: ObservableObject {
+    @Published var runningCount: Int = 0
+    @Published var waitingInputCount: Int = 0
+    @Published var unreadCount: Int = 0
+    @Published var activeUpdateBanner: PillUpdateBanner? = nil
+
+    func update(running: Int, waiting: Int, unread: Int) {
+        if runningCount != running { runningCount = running }
+        if waitingInputCount != waiting { waitingInputCount = waiting }
+        if unreadCount != unread { unreadCount = unread }
+    }
+}
+
 final class CollectorCache: @unchecked Sendable {
     private let lock = NSLock()
     private var lastByProvider: [SessionProviderKind: [SessionItem]] = [:]
@@ -96,18 +111,34 @@ struct SessionCollector: Sendable {
 final class SessionMonitor: ObservableObject {
     static let shared = SessionMonitor()
 
+    let summaryState = IslandSummaryState()
+
     @Published private(set) var items: [SessionItem] = []
     @Published private(set) var allRecentItems: [SessionItem] = []
     @Published private(set) var lastUpdated: Date = Date()
     @Published var presentationMode: IslandPresentationMode = .compact
-    @Published var activeUpdateBanner: PillUpdateBanner? = nil
+    @Published var activeUpdateBanner: PillUpdateBanner? = nil {
+        didSet {
+            if summaryState.activeUpdateBanner != activeUpdateBanner {
+                summaryState.activeUpdateBanner = activeUpdateBanner
+            }
+        }
+    }
     @Published var isPinned: Bool = false
     @Published var isHoveringIsland: Bool = false
     @Published var showSettings: Bool = false
-    @Published var statusFilter: StatusFilter = .allAttention
+    @Published var statusFilter: StatusFilter = .allAttention {
+        didSet {
+            if statusFilter == .recent && oldValue != .recent {
+                refreshNow(includeHistoryOverride: true)
+            }
+        }
+    }
     @Published var providerFilter: SessionProviderKind? = nil
     @Published private(set) var axPermissionHintVisible: Bool = false
     @Published private(set) var isAXTrusted: Bool = true
+
+    private var hasLoadedInitialRecent = false
 
     private let preferences = AppPreferences.shared
     private let workerQueue = DispatchQueue(label: "com.sessionisland.monitor", qos: .utility)
@@ -298,11 +329,14 @@ final class SessionMonitor: ObservableObject {
         }
     }
 
-    func refreshNow() {
+    func refreshNow(includeHistoryOverride: Bool? = nil) {
         refreshAXTrustState()
         guard !isScanning else { return }
         isScanning = true
 
+        // C5：面板收起且不在「最近」页时跳过全部历史计算；仅首次启动或展开在「最近」页时补算
+        let includeIdleHistory = includeHistoryOverride
+            ?? (!hasLoadedInitialRecent || (presentationMode == .expanded && statusFilter == .recent))
         let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let prefs = preferences
         let localCollector = collector
@@ -313,7 +347,7 @@ final class SessionMonitor: ObservableObject {
             let collected = localCollector.collectAll(
                 frontmostBundleId: frontBundle,
                 preferences: prefs,
-                includeIdleHistory: true,
+                includeIdleHistory: includeIdleHistory,
                 cache: cache
             )
             let attentionOnly = collected
@@ -324,18 +358,26 @@ final class SessionMonitor: ObservableObject {
                     }
                     return lhs.updatedAt > rhs.updatedAt
                 }
-            let recentAll = Self.buildSortedRecentList(from: collected)
+            let recentAll: [SessionItem]? = includeIdleHistory ? Self.buildSortedRecentList(from: collected) : nil
 
             let newlyCompleted = ViewReceiptStore.shared.consumeNewlyCompletedItems(from: attentionOnly)
 
             DispatchQueue.main.async {
                 let itemsChanged = (self.items != attentionOnly)
-                let recentChanged = (self.allRecentItems != recentAll)
+                let recentChanged = (recentAll != nil && self.allRecentItems != recentAll!)
                 if itemsChanged {
                     self.items = attentionOnly
+                    self.summaryState.update(
+                        running: attentionOnly.filter { $0.phase == .running }.count,
+                        waiting: attentionOnly.filter { $0.phase == .waitingInput }.count,
+                        unread: attentionOnly.filter { $0.phase == .completedUnread }.count
+                    )
                 }
-                if recentChanged {
-                    self.allRecentItems = recentAll
+                if let recentAll {
+                    self.hasLoadedInitialRecent = true
+                    if recentChanged {
+                        self.allRecentItems = recentAll
+                    }
                 }
                 if itemsChanged || recentChanged {
                     self.lastUpdated = Date()

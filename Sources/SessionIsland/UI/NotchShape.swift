@@ -174,31 +174,37 @@ struct NotchShape: InsettableShape {
     }
 }
 
-/// 用于紧凑态及进行中卡片标签的脉冲呼吸指示器（TimelineView 余弦波驱动，LazyVStack 滚动与非激活面板下也 100% 流畅呼吸）
+/// C6：脉冲呼吸指示器（CoreAnimation repeatForever 驱动，零 24fps TimelineView 重绘、零动态 .shadow 离屏渲染）
 struct PulseDotView: View {
     let color: Color
     let isPulsing: Bool
     var size: CGFloat = 7
 
+    @State private var pulsingPhase = false
+
     var body: some View {
         if isPulsing {
-            TimelineView(.periodic(from: .now, by: 1.0 / 24.0)) { context in
-                let t = context.date.timeIntervalSinceReferenceDate
-                let wave = (sin(t * 3.4) + 1.0) * 0.5 // 0.0 ... 1.0
-                ZStack {
-                    Circle()
-                        .fill(color.opacity(0.42 * (1.0 - wave * 0.65)))
-                        .frame(width: size * 2.3, height: size * 2.3)
-                        .scaleEffect(0.68 + 0.62 * wave)
+            ZStack {
+                // 静态柔和光晕外圈（仅做 GPU transform/opacity 插值，无离屏 shadow）
+                Circle()
+                    .fill(color.opacity(0.32))
+                    .frame(width: size * 2.2, height: size * 2.2)
+                    .scaleEffect(pulsingPhase ? 1.24 : 0.72)
+                    .opacity(pulsingPhase ? 0.25 : 0.90)
 
-                    Circle()
-                        .fill(color)
-                        .frame(width: size, height: size)
-                        .opacity(0.48 + 0.52 * wave)
-                        .scaleEffect(0.85 + 0.20 * wave)
-                        .shadow(color: color.opacity(0.75 * wave), radius: 3)
-                }
-                .frame(width: size * 2.2, height: size * 2.2)
+                Circle()
+                    .fill(color)
+                    .frame(width: size, height: size)
+                    .scaleEffect(pulsingPhase ? 1.06 : 0.88)
+                    .opacity(pulsingPhase ? 1.0 : 0.62)
+            }
+            .frame(width: size * 2.2, height: size * 2.2)
+            .animation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true), value: pulsingPhase)
+            .onAppear {
+                pulsingPhase = true
+            }
+            .onDisappear {
+                pulsingPhase = false
             }
         } else {
             Circle()

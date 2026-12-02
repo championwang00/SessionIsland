@@ -19,6 +19,18 @@ struct GrokBotProvider {
         [persistenceDir]
     }
 
+    private static let selectionCache = StatFileCache<String>(maxEntries: 16)
+    private static let rosterCache = StatFileCache<[[String: Any]]>(maxEntries: 16)
+    private static let replicaCache = StatFileCache<RawReplicaTail>(maxEntries: 256)
+
+    private struct RawReplicaTail {
+        var isStreaming = false
+        var lastEntryTsSec: TimeInterval = 0
+        var isWidgetSendMessage = false
+        var isUserRole = false
+        var lastText: String?
+    }
+
     private struct LiveSidebarEntry {
         let rawName: String
         var isWorking: Bool
@@ -66,11 +78,14 @@ struct GrokBotProvider {
 
         for item in decodedEntries {
             if item.key == selectionSuffix {
-                if let data = try? Data(contentsOf: URL(fileURLWithPath: item.path)),
-                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let val = obj["value"] as? [String: Any],
-                   let aid = val["agentId"] as? String, !aid.isEmpty {
-                    selectedAgentId = aid
+                selectedAgentId = Self.selectionCache.getOrParse(path: item.path) {
+                    guard let data = try? Data(contentsOf: URL(fileURLWithPath: item.path)),
+                          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let val = obj["value"] as? [String: Any],
+                          let aid = val["agentId"] as? String, !aid.isEmpty else {
+                        return nil
+                    }
+                    return aid
                 }
             } else if item.key.hasPrefix(replicaPrefix) {
                 let agentId = String(item.key.dropFirst(replicaPrefix.count))
@@ -80,10 +95,15 @@ struct GrokBotProvider {
             }
         }
 
-        guard let rosterData = try? Data(contentsOf: URL(fileURLWithPath: activeRoster.path)),
-              let rosterObj = try? JSONSerialization.jsonObject(with: rosterData) as? [String: Any],
-              let rosterVal = rosterObj["value"] as? [String: Any],
-              let rows = rosterVal["rows"] as? [[String: Any]] else {
+        guard let rows = Self.rosterCache.getOrParse(path: activeRoster.path, parse: {
+            guard let rosterData = try? Data(contentsOf: URL(fileURLWithPath: activeRoster.path)),
+                  let rosterObj = try? JSONSerialization.jsonObject(with: rosterData) as? [String: Any],
+                  let rosterVal = rosterObj["value"] as? [String: Any],
+                  let rows = rosterVal["rows"] as? [[String: Any]] else {
+                return nil
+            }
+            return rows
+        }) else {
             return nil
         }
 
@@ -512,40 +532,47 @@ struct GrokBotProvider {
 
     private func inspectReplicaTail(path: String?, now: TimeInterval, ackAnchor: TimeInterval) -> ReplicaTailInfo {
         guard let path,
-              let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let val = root["value"] as? [String: Any],
-              let entries = val["entries"] as? [[String: Any]],
-              let lastEntry = entries.last else {
+              let raw = Self.replicaCache.getOrParse(path: path, parse: {
+                  guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+                        let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                        let val = root["value"] as? [String: Any],
+                        let entries = val["entries"] as? [[String: Any]],
+                        let lastEntry = entries.last else {
+                      return nil
+                  }
+                  var r = RawReplicaTail()
+                  for entry in entries.suffix(3) {
+                      if (entry["isStreaming"] as? Bool) == true {
+                          r.isStreaming = true
+                      }
+                  }
+                  let entryTsRaw = (lastEntry["timestampMs"] as? Double) ?? 0
+                  r.lastEntryTsSec = normalizeEpochSeconds(entryTsRaw)
+                  let kind = lastEntry["kind"] as? String ?? ""
+                  let role = lastEntry["role"] as? String ?? ""
+                  let msg = lastEntry["message"] as? [String: Any]
+                  let msgType = msg?["type"] as? String ?? ""
+                  r.isWidgetSendMessage = (kind == "send-message" && msgType == "widget")
+                  r.isUserRole = (role == "user")
+                  if let content = msg?["content"] as? String, !content.isEmpty {
+                      r.lastText = content
+                  } else if let content = lastEntry["content"] as? String, !content.isEmpty {
+                      r.lastText = content
+                  }
+                  return r
+              }) else {
             return ReplicaTailInfo()
         }
 
         var info = ReplicaTailInfo()
-        for entry in entries.suffix(3) {
-            if (entry["isStreaming"] as? Bool) == true {
-                info.isStreaming = true
-            }
-        }
-
-        let entryTsRaw = (lastEntry["timestampMs"] as? Double) ?? 0
-        let entryTsSec = normalizeEpochSeconds(entryTsRaw)
-        let kind = lastEntry["kind"] as? String ?? ""
-        let role = lastEntry["role"] as? String ?? ""
-        let msg = lastEntry["message"] as? [String: Any]
-        let msgType = msg?["type"] as? String ?? ""
-
-        if kind == "send-message" && msgType == "widget" && entryTsSec > ackAnchor - 2.0 {
+        info.isStreaming = raw.isStreaming
+        if raw.isWidgetSendMessage && raw.lastEntryTsSec > ackAnchor - 2.0 {
             info.isWidgetPending = true
         }
-        if role == "user" && entryTsSec > 0 && (now - entryTsSec) <= 25 {
+        if raw.isUserRole && raw.lastEntryTsSec > 0 && (now - raw.lastEntryTsSec) <= 25 {
             info.justSentByUser = true
         }
-        if let content = msg?["content"] as? String, !content.isEmpty {
-            info.lastText = content
-        } else if let content = lastEntry["content"] as? String, !content.isEmpty {
-            info.lastText = content
-        }
-
+        info.lastText = raw.lastText
         return info
     }
 

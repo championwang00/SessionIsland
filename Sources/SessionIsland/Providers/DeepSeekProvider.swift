@@ -6,6 +6,9 @@ struct DeepSeekProvider {
     private let projCacheSessionsDir: String
     private let rawSessionsDir: String
 
+    private static let workspaceCache = StatFileCache<WorkspaceMeta>(maxEntries: 8)
+    private static let sessionRowsCache = StatFileCache<[String: Any]>(maxEntries: 512)
+
     init(homeDirectory: String = NSHomeDirectory()) {
         self.dshDir = (homeDirectory as NSString).appendingPathComponent(".dsh")
         self.workspaceJSONPath = (dshDir as NSString).appendingPathComponent("storages/workspace.json")
@@ -38,12 +41,19 @@ struct DeepSeekProvider {
             if wsMeta.archivedSessionIds.contains(sessionId) { continue }
 
             let fullPath = (projCacheSessionsDir as NSString).appendingPathComponent(fileName)
-            guard let data = try? Data(contentsOf: URL(fileURLWithPath: fullPath)),
-                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let record = root["record"] as? [String: Any],
-                  let rows = record["rows"] as? [String: Any] else {
+            guard let cached = Self.sessionRowsCache.getOrParseWithStat(path: fullPath, parse: {
+                guard let data = try? Data(contentsOf: URL(fileURLWithPath: fullPath)),
+                      let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let record = root["record"] as? [String: Any],
+                      let rows = record["rows"] as? [String: Any] else {
+                    return nil
+                }
+                return rows
+            }) else {
                 continue
             }
+            let rows = cached.value
+            let fileMtimeSec = cached.stat.mtime.timeIntervalSince1970
 
             let isBlank = ((rows["sessionListMetadata"] as? [String: Any])?["val"] as? [String: Any])?["blank"] as? Bool ?? false
             if isBlank { continue }
@@ -74,7 +84,7 @@ struct DeepSeekProvider {
 
             let timeVal = (rows["timeContext"] as? [String: Any])?["val"] as? [String: Any]
             let lastMsgMs = (timeVal?["lastMessageTime"] as? Double)
-                ?? (FileLockProbe.modificationDate(of: fullPath)?.timeIntervalSince1970 ?? 0) * 1000.0
+                ?? (fileMtimeSec * 1000.0)
             let lastPromptMs = ((rows["sessionListMetadata"] as? [String: Any])?["val"] as? [String: Any])?["lastPromptAt"] as? Double ?? 0
 
             let lastMsgSec = lastMsgMs > 100_000_000_000 ? lastMsgMs / 1000.0 : lastMsgMs
@@ -167,31 +177,33 @@ struct DeepSeekProvider {
     }
 
     private func parseWorkspaceMetadata() -> WorkspaceMeta {
-        var meta = WorkspaceMeta()
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: workspaceJSONPath)),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return meta
-        }
+        Self.workspaceCache.getOrParse(path: workspaceJSONPath) {
+            var meta = WorkspaceMeta()
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: workspaceJSONPath)),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return nil
+            }
 
-        if let global = json["global"] as? [String: Any],
-           let archived = global["archivedSessionIds"] as? [String] {
-            meta.archivedSessionIds = Set(archived)
-        }
+            if let global = json["global"] as? [String: Any],
+               let archived = global["archivedSessionIds"] as? [String] {
+                meta.archivedSessionIds = Set(archived)
+            }
 
-        if let tables = json["tables"] as? [String: Any],
-           let workspaces = tables["workspaces"] as? [String: Any] {
-            for (_, wsObj) in workspaces {
-                guard let ws = wsObj as? [String: Any] else { continue }
-                let path = ws["path"] as? String
-                let title = ws["title"] as? String
-                let sids = (ws["sessionIds"] as? [String]) ?? []
-                for sid in sids {
-                    if let path { meta.sessionToWorkspacePath[sid] = path }
-                    if let title { meta.sessionToWorkspaceTitle[sid] = title }
+            if let tables = json["tables"] as? [String: Any],
+               let workspaces = tables["workspaces"] as? [String: Any] {
+                for (_, wsObj) in workspaces {
+                    guard let ws = wsObj as? [String: Any] else { continue }
+                    let path = ws["path"] as? String
+                    let title = ws["title"] as? String
+                    let sids = (ws["sessionIds"] as? [String]) ?? []
+                    for sid in sids {
+                        if let path { meta.sessionToWorkspacePath[sid] = path }
+                        if let title { meta.sessionToWorkspaceTitle[sid] = title }
+                    }
                 }
             }
-        }
-        return meta
+            return meta
+        } ?? WorkspaceMeta()
     }
 
     /// R5：不再对 session.lock 做 flock 探测；改用 libproc 读取 DeepSeek 进程当前打开的 session.lock 路径
