@@ -34,7 +34,10 @@ struct CodexGPTProvider {
             return nil
         }
 
-        let activeTurnIds = fetchActiveChatTurns(now: now)
+        // 运行态真相源查询失败（锁忙等）→ 返回 nil，由 CollectorCache 复用上一帧，绝不误判为「已停止」
+        guard let activeTurnIds = fetchActiveChatTurns(now: now) else {
+            return nil
+        }
         let pendingSuggestionIds = fetchPendingSuggestionThreadIds()
         let unreadInboxByThread = fetchUnreadInboxItems()
         let automationByThread = fetchAutomationRuns()
@@ -386,10 +389,11 @@ struct CodexGPTProvider {
         return entry.hostId.hasPrefix("chatgpt:") || entry.hostId.hasPrefix("remote")
     }
 
-    private func fetchActiveChatTurns(now: TimeInterval) -> Set<String> {
+    private func fetchActiveChatTurns(now: TimeInterval) -> Set<String>? {
         let sql = "SELECT thread_id, observed_at_ms FROM active_chat_turns;"
+        guard let rows = SQLiteReader.queryOptional(path: codexDBPath, sql: sql) else { return nil }
         var set = Set<String>()
-        for row in SQLiteReader.query(path: codexDBPath, sql: sql) {
+        for row in rows {
             guard let tid = row["thread_id"]?.stringValue, !tid.isEmpty else { continue }
             if let obs = DateParser.dateFromUnix(row["observed_at_ms"]?.doubleValue) {
                 if now - obs.timeIntervalSince1970 <= 1800 {

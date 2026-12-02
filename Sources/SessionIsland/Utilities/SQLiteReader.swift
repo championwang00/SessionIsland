@@ -56,25 +56,15 @@ enum SQLiteValue {
 }
 
 enum SQLiteReader {
-    /// 只读打开 SQLite 数据库（不使用 immutable=1，以便感知 -wal 最新事务提交）
-    /// 当数据库存在但因宿主刚完成 checkpoint 删除了 -wal 等原因导致普通只读打开返回 nil 时，自动降级为 immutable=1 URI 重试一次
+    /// 只读打开 SQLite 数据库（R6：绝不使用 immutable=1，以便感知 -wal 最新事务提交）
+    /// 打开/查询失败返回 nil，由调用方（CollectorCache）复用上一帧结果，避免读到 checkpoint 之前的旧状态
     static func queryOptional(path: String, sql: String) -> [[String: SQLiteValue]]? {
         guard FileManager.default.fileExists(atPath: path) else {
             return []
         }
-
-        if let rows = executeQuery(
+        return executeQuery(
             openTarget: path,
             flags: SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX,
-            sql: sql
-        ) {
-            return rows
-        }
-
-        let immutableURI = URL(fileURLWithPath: path).absoluteString + "?immutable=1"
-        return executeQuery(
-            openTarget: immutableURI,
-            flags: SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX,
             sql: sql
         )
     }

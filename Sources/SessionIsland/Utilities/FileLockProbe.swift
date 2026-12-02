@@ -49,8 +49,13 @@ enum FileLockProbe {
             let fileSize = try handle.seekToEnd()
             let offset = fileSize > UInt64(maxBytes) ? fileSize - UInt64(maxBytes) : 0
             try handle.seek(toOffset: offset)
-            let data = handle.readDataToEndOfFile()
-            return String(data: data, encoding: .utf8)
+            var data = handle.readDataToEndOfFile()
+            // 从中间截断时首行必是残行（可能落在多字节字符中间）：丢弃到首个 \n 为止
+            if offset > 0, let nl = data.firstIndex(of: 0x0A) {
+                data = data.subdata(in: data.index(after: nl)..<data.endIndex)
+            }
+            // 容错解码：即便仍有非法字节也不会整段返回 nil
+            return String(decoding: data, as: UTF8.self)
         } catch {
             return nil
         }
