@@ -57,20 +57,100 @@ struct SessionCollector: Sendable {
     let deepseekProvider = DeepSeekProvider()
     let claudeProvider = ClaudeProvider()
 
-    /// P2-1：各 Provider 声明的根目录（供 FileEventHub 递归监听）
+    var providers: [any SessionProvider] {
+        [antigravityProvider, codexProvider, grokBotProvider, deepseekProvider, claudeProvider]
+    }
+
+    /// P2-1 / P2-3：聚合所有 SessionProvider 声明的根目录（供 FileEventHub 递归监听）
     var watchRootMappings: [(SessionProviderKind, String)] {
-        let home = NSHomeDirectory()
-        return [
-            (.antigravity, (home as NSString).appendingPathComponent(".gemini/antigravity")),
-            (.gpt, (home as NSString).appendingPathComponent(".codex")),
-            (.grokBot, (home as NSString).appendingPathComponent("Library/Application Support/Grok Bot/sand-client-persistence")),
-            (.deepseek, (home as NSString).appendingPathComponent(".dsh")),
-            (.claude, (home as NSString).appendingPathComponent(".claude/sessions")),
-            (.claude, (home as NSString).appendingPathComponent(".claude/projects")),
-            (.claude, (home as NSString).appendingPathComponent("Library/Application Support/Claude/claude-code-sessions")),
-            (.claude, (home as NSString).appendingPathComponent("Library/Application Support/Claude/local-agent-mode-sessions")),
-            (.claude, (home as NSString).appendingPathComponent("Library/Application Support/SessionIsland/claude-events"))
-        ]
+        providers.flatMap { p in p.watchRoots.map { (p.kind, $0) } }
+    }
+
+    /// P2-3：withTaskGroup 并发采集所有脏 Provider，单 Provider 300ms 超时即复用 CollectorCache 上一帧
+    func collectAllAsync(
+        frontmostBundleId: String?,
+        preferences: AppPreferences,
+        includeIdleHistory: Bool,
+        cache: CollectorCache? = nil,
+        dirtyProviders: Set<SessionProviderKind>? = nil,
+        timeoutMs: UInt64 = 300
+    ) async -> (items: [SessionItem], diagnostics: [ProviderDiagnostics]) {
+        let totalState = Obs.collectSignpost.beginInterval("collectAllAsync")
+        defer { Obs.collectSignpost.endInterval("collectAllAsync", totalState) }
+
+        let context = ProviderCollectContext(
+            frontmostBundleId: frontmostBundleId,
+            preferences: preferences,
+            includeIdleHistory: includeIdleHistory
+        )
+
+        var toRun: [any SessionProvider] = []
+        var cachedByKind: [SessionProviderKind: [SessionItem]] = [:]
+        for p in providers {
+            let needsRun: Bool
+            if let dirtyProviders {
+                needsRun = dirtyProviders.contains(p.kind) || cache?.cached(provider: p.kind) == nil
+            } else {
+                needsRun = true
+            }
+            if needsRun {
+                toRun.append(p)
+            } else {
+                cachedByKind[p.kind] = cache?.cached(provider: p.kind) ?? []
+            }
+        }
+
+        var resultsByKind = cachedByKind
+        var diags: [ProviderDiagnostics] = []
+
+        await withTaskGroup(of: ProviderResult.self) { group in
+            for provider in toRun {
+                group.addTask {
+                    await Self.runWithTimeout(provider: provider, context: context, timeoutMs: timeoutMs)
+                }
+            }
+            for await res in group {
+                diags.append(res.diagnostics)
+                let merged = cache?.merge(provider: res.kind, newItems: res.items) ?? (res.items ?? [])
+                resultsByKind[res.kind] = merged
+            }
+        }
+
+        var all: [SessionItem] = []
+        for p in providers {
+            all.append(contentsOf: resultsByKind[p.kind] ?? [])
+        }
+        return (all, diags)
+    }
+
+    /// 单 Provider 超时保护（非阻塞竞速：超时即返回 items=nil + degradedReason，外层复用上一帧）
+    private static func runWithTimeout(
+        provider: any SessionProvider,
+        context: ProviderCollectContext,
+        timeoutMs: UInt64
+    ) async -> ProviderResult {
+        await withTaskGroup(of: ProviderResult.self) { group in
+            group.addTask(priority: .utility) {
+                await provider.collect(context: context)
+            }
+            group.addTask(priority: .utility) {
+                try? await Task.sleep(nanoseconds: timeoutMs * 1_000_000)
+                return ProviderResult(
+                    kind: provider.kind,
+                    items: nil,
+                    diagnostics: ProviderDiagnostics(
+                        kind: provider.kind,
+                        durationMs: Int(timeoutMs),
+                        itemCount: 0,
+                        source: "timeout",
+                        degradedReason: "timeout>\(timeoutMs)ms"
+                    )
+                )
+            }
+            let first = await group.next()!
+            group.cancelAll()
+            return first
+        }
     }
 
     func collectAll(
@@ -265,6 +345,9 @@ final class SessionMonitor: ObservableObject {
     func start() {
         setupFileWatchers()
         setupWorkspaceObservers()
+        GrokAXObserver.shared.start { [weak self] in
+            self?.refreshNow(dirtyProviders: [.grokBot])
+        }
 
         // P2-1：事件驱动为主，兜底轮询降至 15s
         pollTimer?.invalidate()
@@ -287,6 +370,7 @@ final class SessionMonitor: ObservableObject {
         pollTimer = nil
         fileEventHub?.stop()
         fileEventHub = nil
+        GrokAXObserver.shared.stop()
         for obs in workspaceObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
@@ -324,6 +408,9 @@ final class SessionMonitor: ObservableObject {
                 if trusted {
                     if self.axPermissionHintVisible {
                         self.axPermissionHintVisible = false
+                    }
+                    if !GrokAXObserver.shared.isObserving {
+                        GrokAXObserver.shared.attachIfRunning()
                     }
                     let checkNow = Date()
                     if forceWriteSnapshot || allowPrewarm || checkNow.timeIntervalSince(self.lastPrewarmAt) >= 30.0 {
@@ -381,15 +468,19 @@ final class SessionMonitor: ObservableObject {
         let localCollector = collector
         let cache = collectorCache
 
-        workerQueue.async { [weak self] in
+        Task.detached(priority: .utility) { [weak self] in
             guard let self else { return }
-            let collected = localCollector.collectAll(
+            let (collected, diags) = await localCollector.collectAllAsync(
                 frontmostBundleId: frontBundle,
                 preferences: prefs,
                 includeIdleHistory: includeIdleHistory,
                 cache: cache,
-                dirtyProviders: effectiveDirty
+                dirtyProviders: effectiveDirty,
+                timeoutMs: 300
             )
+            for d in diags where d.degradedReason != nil {
+                Obs.collectLog.warning("provider=\(d.kind.rawValue, privacy: .public) degraded=\(d.degradedReason ?? "", privacy: .public) ms=\(d.durationMs)")
+            }
             let attentionOnly = collected
                 .filter { $0.phase.isActionable }
                 .sorted { lhs, rhs in
@@ -402,7 +493,7 @@ final class SessionMonitor: ObservableObject {
 
             let newlyCompleted = ViewReceiptStore.shared.consumeNewlyCompletedItems(from: attentionOnly)
 
-            DispatchQueue.main.async {
+            await MainActor.run {
                 let itemsChanged = (self.items != attentionOnly)
                 let recentChanged = (recentAll != nil && self.allRecentItems != recentAll!)
                 if itemsChanged {

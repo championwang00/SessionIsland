@@ -9,7 +9,21 @@ struct GrokBotProvider {
     private static let liveCacheLock = NSLock()
     private static var cachedLiveSidebarMap: [String: LiveSidebarEntry] = [:]
     private static var cachedLiveSidebarAt: TimeInterval = 0
-    private static let liveSidebarCacheTTL: TimeInterval = 4.5
+    private static var axObserverActive: Bool = false
+    private static let fallbackSidebarCacheTTL: TimeInterval = 4.5
+    private static let observerSidebarCacheTTL: TimeInterval = 30.0
+
+    static func setAXObserverActive(_ active: Bool) {
+        liveCacheLock.lock()
+        axObserverActive = active
+        liveCacheLock.unlock()
+    }
+
+    static func invalidateLiveSidebarCache() {
+        liveCacheLock.lock()
+        cachedLiveSidebarAt = 0
+        liveCacheLock.unlock()
+    }
 
     init(homeDirectory: String = NSHomeDirectory(), enableLiveAX: Bool = true) {
         self.persistenceDir = (homeDirectory as NSString)
@@ -350,7 +364,8 @@ struct GrokBotProvider {
 
         let now = Date().timeIntervalSince1970
         Self.liveCacheLock.lock()
-        if Self.cachedLiveSidebarAt > 0 && now - Self.cachedLiveSidebarAt <= Self.liveSidebarCacheTTL {
+        let activeTTL = Self.axObserverActive ? Self.observerSidebarCacheTTL : Self.fallbackSidebarCacheTTL
+        if Self.cachedLiveSidebarAt > 0 && now - Self.cachedLiveSidebarAt <= activeTTL {
             let cached = Self.cachedLiveSidebarMap
             Self.liveCacheLock.unlock()
             return cached

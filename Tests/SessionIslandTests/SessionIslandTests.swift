@@ -427,4 +427,20 @@ final class SessionIslandTests: XCTestCase {
         let r2 = SQLiteReader.queryOptional(path: dbPath, sql: "SELECT v FROM kv WHERE k = 'state';")
         XCTAssertEqual(r2?.first?["v"]?.stringValue, "v2")
     }
+
+    // MARK: - 8. P2-3 异步并发采集协议验证
+
+    func testSessionCollectorConcurrentAsync() async {
+        let collector = SessionCollector()
+        let cache = CollectorCache()
+        let (_, diags) = await collector.collectAllAsync(
+            frontmostBundleId: nil,
+            preferences: AppPreferences.shared,
+            includeIdleHistory: false,
+            cache: cache,
+            dirtyProviders: nil,
+            timeoutMs: 2000
+        )
+        XCTAssertEqual(diags.count, 5)
+    }
 }
