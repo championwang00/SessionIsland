@@ -406,4 +406,25 @@ final class SessionIslandTests: XCTestCase {
         XCTAssertEqual(third, "v2-updated")
         XCTAssertEqual(parseCalls, 2)
     }
+
+    // MARK: - 7. P2-2 SQLiteConnectionPool data_version 增量刷新验证
+
+    func testSQLiteConnectionPoolDataVersionIncremental() throws {
+        let dbPath = try execSQL("pool-test.sqlite", [
+            "CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT);",
+            "INSERT INTO kv VALUES ('state', 'v1');"
+        ])
+        let r1 = SQLiteReader.queryOptional(path: dbPath, sql: "SELECT v FROM kv WHERE k = 'state';")
+        XCTAssertEqual(r1?.first?["v"]?.stringValue, "v1")
+        let s1 = try XCTUnwrap(SQLiteConnectionPool.shared.versionStamp(of: dbPath))
+        let s2 = try XCTUnwrap(SQLiteConnectionPool.shared.versionStamp(of: dbPath))
+        XCTAssertEqual(s1.dataVersion, s2.dataVersion)
+
+        // 外部连接写入 -> data_version 递增，常驻只读连接必须立即看到 v2（绝不读旧缓存）
+        _ = try execSQL("pool-test.sqlite", ["UPDATE kv SET v = 'v2' WHERE k = 'state';"])
+        let s3 = try XCTUnwrap(SQLiteConnectionPool.shared.versionStamp(of: dbPath))
+        XCTAssertNotEqual(s1.dataVersion, s3.dataVersion)
+        let r2 = SQLiteReader.queryOptional(path: dbPath, sql: "SELECT v FROM kv WHERE k = 'state';")
+        XCTAssertEqual(r2?.first?["v"]?.stringValue, "v2")
+    }
 }

@@ -55,44 +55,176 @@ enum SQLiteValue {
     }
 }
 
-enum SQLiteReader {
-    /// 只读打开 SQLite 数据库（R6：绝不使用 immutable=1，以便感知 -wal 最新事务提交）
-    /// 打开/查询失败返回 nil，由调用方（CollectorCache）复用上一帧结果，避免读到 checkpoint 之前的旧状态
-    static func queryOptional(path: String, sql: String) -> [[String: SQLiteValue]]? {
-        guard FileManager.default.fileExists(atPath: path) else {
-            return []
-        }
-        return executeQuery(
-            openTarget: path,
-            flags: SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX,
-            sql: sql
-        )
-    }
+/// P2-2：常驻只读 SQLite 连接池 + `PRAGMA data_version` 增量跳过
+/// - 每个库路径一条常驻只读连接（串行队列持有），R6：绝不使用 `immutable=1`
+/// - 每轮先执行 `PRAGMA data_version;`（微秒级），未变则直接复用已缓存查询结果，整库跳过
+/// - 每条语句执行完立刻 `sqlite3_reset` + `sqlite3_finalize`，确保 rollback journal 库（如 .codex-global-state.sqlite）读事务最短、立即释放 SHARED 锁
+final class SQLiteConnectionPool: @unchecked Sendable {
+    static let shared = SQLiteConnectionPool()
 
-    private static func executeQuery(
-        openTarget: String,
-        flags: Int32,
-        sql: String
-    ) -> [[String: SQLiteValue]]? {
+    private final class Slot {
+        let queue: DispatchQueue
         var db: OpaquePointer?
-        let openResult = sqlite3_open_v2(openTarget, &db, flags, nil)
-        guard openResult == SQLITE_OK, let handle = db else {
+        var inode: UInt64 = 0
+        var lastDataVersion: Int64 = -1
+        var cachedQueries: [String: [[String: SQLiteValue]]] = [:]
+
+        init(path: String) {
+            self.queue = DispatchQueue(label: "com.sessionisland.sqlite.\(abs(path.hashValue))", qos: .utility)
+        }
+
+        deinit {
             if let db {
                 sqlite3_close_v2(db)
             }
+        }
+    }
+
+    private let poolLock = NSLock()
+    private var slots: [String: Slot] = [:]
+
+    private init() {}
+
+    private func slot(for path: String) -> Slot {
+        poolLock.lock()
+        defer { poolLock.unlock() }
+        if let existing = slots[path] {
+            return existing
+        }
+        if slots.count > 64 {
+            // 防止测试或临时路径积累过多连接
+            slots.removeAll(keepingCapacity: true)
+        }
+        let created = Slot(path: path)
+        slots[path] = created
+        return created
+    }
+
+    /// 返回当前库的 `(inode, dataVersion)`；文件不存在或打开失败返回 nil
+    func versionStamp(of path: String) -> (inode: UInt64, dataVersion: Int64)? {
+        guard let st = FileLockProbe.statInfo(path) else {
+            closeSlotIfNeeded(path: path)
             return nil
         }
-        defer {
-            sqlite3_close_v2(handle)
+        let s = slot(for: path)
+        return s.queue.sync {
+            guard ensureOpenLocked(slot: s, path: path, inode: st.inode),
+                  let db = s.db,
+                  let dv = readDataVersionLocked(db: db) else {
+                return nil
+            }
+            if dv != s.lastDataVersion {
+                s.lastDataVersion = dv
+                s.cachedQueries.removeAll(keepingCapacity: true)
+            }
+            return (st.inode, dv)
         }
+    }
 
-        sqlite3_busy_timeout(handle, 400)
+    func queryOptional(path: String, sql: String) -> [[String: SQLiteValue]]? {
+        guard let st = FileLockProbe.statInfo(path) else {
+            closeSlotIfNeeded(path: path)
+            return []
+        }
+        let s = slot(for: path)
+        return s.queue.sync {
+            guard ensureOpenLocked(slot: s, path: path, inode: st.inode),
+                  let db = s.db,
+                  let dv = readDataVersionLocked(db: db) else {
+                return nil
+            }
+            if dv == s.lastDataVersion, let hit = s.cachedQueries[sql] {
+                return hit
+            }
+            if dv != s.lastDataVersion {
+                s.lastDataVersion = dv
+                s.cachedQueries.removeAll(keepingCapacity: true)
+            }
+            guard let rows = executeQueryLocked(db: db, sql: sql) else {
+                return nil
+            }
+            s.cachedQueries[sql] = rows
+            return rows
+        }
+    }
 
+    func closeAll() {
+        poolLock.lock()
+        let all = Array(slots.values)
+        slots.removeAll()
+        poolLock.unlock()
+        for s in all {
+            s.queue.sync {
+                if let db = s.db {
+                    sqlite3_close_v2(db)
+                    s.db = nil
+                }
+                s.cachedQueries.removeAll()
+                s.lastDataVersion = -1
+            }
+        }
+    }
+
+    private func closeSlotIfNeeded(path: String) {
+        poolLock.lock()
+        let removed = slots.removeValue(forKey: path)
+        poolLock.unlock()
+        if let removed {
+            removed.queue.sync {
+                if let db = removed.db {
+                    sqlite3_close_v2(db)
+                    removed.db = nil
+                }
+            }
+        }
+    }
+
+    private func ensureOpenLocked(slot: Slot, path: String, inode: UInt64) -> Bool {
+        if let _ = slot.db, slot.inode == inode {
+            return true
+        }
+        if let old = slot.db {
+            sqlite3_close_v2(old)
+            slot.db = nil
+        }
+        slot.cachedQueries.removeAll(keepingCapacity: true)
+        slot.lastDataVersion = -1
+
+        var handle: OpaquePointer?
+        let rc = sqlite3_open_v2(path, &handle, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil)
+        guard rc == SQLITE_OK, let db = handle else {
+            if let handle { sqlite3_close_v2(handle) }
+            return false
+        }
+        sqlite3_busy_timeout(db, 150)
+        slot.db = db
+        slot.inode = inode
+        return true
+    }
+
+    private func readDataVersionLocked(db: OpaquePointer) -> Int64? {
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let statement = stmt else {
+        guard sqlite3_prepare_v2(db, "PRAGMA data_version;", -1, &stmt, nil) == SQLITE_OK,
+              let statement = stmt else {
             return nil
         }
         defer {
+            sqlite3_reset(statement)
+            sqlite3_finalize(statement)
+        }
+        if sqlite3_step(statement) == SQLITE_ROW {
+            return sqlite3_column_int64(statement, 0)
+        }
+        return nil
+    }
+
+    private func executeQueryLocked(db: OpaquePointer, sql: String) -> [[String: SQLiteValue]]? {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let statement = stmt else {
+            return nil
+        }
+        defer {
+            sqlite3_reset(statement)
             sqlite3_finalize(statement)
         }
 
@@ -113,6 +245,7 @@ enum SQLiteReader {
             let step = sqlite3_step(statement)
             if step == SQLITE_ROW {
                 var row: [String: SQLiteValue] = [:]
+                row.reserveCapacity(Int(colCount))
                 for i in 0..<colCount {
                     let key = colNames[Int(i)]
                     let type = sqlite3_column_type(statement, i)
@@ -134,10 +267,10 @@ enum SQLiteReader {
                 rows.append(row)
             } else if step == SQLITE_BUSY || step == SQLITE_LOCKED {
                 busyRetries += 1
-                if busyRetries > 20 {
+                if busyRetries > 3 {
                     return nil
                 }
-                usleep(10_000)
+                usleep(5_000)
                 continue
             } else if step == SQLITE_DONE {
                 break
@@ -145,8 +278,14 @@ enum SQLiteReader {
                 return nil
             }
         }
-
         return rows
+    }
+}
+
+enum SQLiteReader {
+    /// 只读打开 SQLite 数据库（R6：绝不使用 immutable=1，走常驻只读连接池 + PRAGMA data_version 增量跳过）
+    static func queryOptional(path: String, sql: String) -> [[String: SQLiteValue]]? {
+        SQLiteConnectionPool.shared.queryOptional(path: path, sql: sql)
     }
 
     static func query(path: String, sql: String) -> [[String: SQLiteValue]] {

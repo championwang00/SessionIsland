@@ -66,5 +66,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         IslandWindowController.shared.teardown()
         monitor.stop()
         ViewReceiptStore.shared.flush()
+        SQLiteConnectionPool.shared.closeAll()
     }
 }

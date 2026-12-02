@@ -481,7 +481,22 @@ struct CodexGPTProvider {
         return map
     }
 
+    private static let globalJsonCacheLock = NSLock()
+    private static var cachedElectronUnread: (path: String, inode: UInt64, dataVersion: Int64, ids: Set<String>)?
+    private static var cachedUserActivity: (path: String, inode: UInt64, dataVersion: Int64, map: [String: TimeInterval])?
+
     private func fetchElectronUnreadThreadIds() -> Set<String>? {
+        let stamp = SQLiteConnectionPool.shared.versionStamp(of: globalStateDBPath)
+        if let stamp {
+            Self.globalJsonCacheLock.lock()
+            if let hit = Self.cachedElectronUnread,
+               hit.path == globalStateDBPath, hit.inode == stamp.inode, hit.dataVersion == stamp.dataVersion {
+                Self.globalJsonCacheLock.unlock()
+                return hit.ids
+            }
+            Self.globalJsonCacheLock.unlock()
+        }
+
         let sql = "SELECT value FROM settings WHERE key = 'electron-thread-read-state-v1' LIMIT 1;"
         guard let rows = SQLiteReader.queryOptional(path: globalStateDBPath, sql: sql) else {
             return nil
@@ -502,6 +517,11 @@ struct CodexGPTProvider {
                     }
                 }
             }
+        }
+        if let stamp {
+            Self.globalJsonCacheLock.lock()
+            Self.cachedElectronUnread = (globalStateDBPath, stamp.inode, stamp.dataVersion, ids)
+            Self.globalJsonCacheLock.unlock()
         }
         return ids
     }
@@ -526,6 +546,17 @@ struct CodexGPTProvider {
     }
 
     private func fetchUserActivityTimes() -> [String: TimeInterval] {
+        let stamp = SQLiteConnectionPool.shared.versionStamp(of: globalStateDBPath)
+        if let stamp {
+            Self.globalJsonCacheLock.lock()
+            if let hit = Self.cachedUserActivity,
+               hit.path == globalStateDBPath, hit.inode == stamp.inode, hit.dataVersion == stamp.dataVersion {
+                Self.globalJsonCacheLock.unlock()
+                return hit.map
+            }
+            Self.globalJsonCacheLock.unlock()
+        }
+
         let sql = "SELECT value FROM settings WHERE key = 'thread-user-activity-times-v1' LIMIT 1;"
         guard let row = SQLiteReader.query(path: globalStateDBPath, sql: sql).first,
               let jsonStr = row["value"]?.stringValue,
@@ -544,6 +575,11 @@ struct CodexGPTProvider {
             } else {
                 result[k] = max(result[k] ?? 0, sec)
             }
+        }
+        if let stamp {
+            Self.globalJsonCacheLock.lock()
+            Self.cachedUserActivity = (globalStateDBPath, stamp.inode, stamp.dataVersion, result)
+            Self.globalJsonCacheLock.unlock()
         }
         return result
     }
