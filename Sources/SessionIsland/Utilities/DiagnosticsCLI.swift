@@ -11,6 +11,10 @@ enum DiagnosticsCLI {
         if args.contains("--selftest-dates") {
             exit(selftestDates() ? 0 : 1)
         }
+        if args.contains("--calibrate-claude") {
+            print(ClaudeProvider().calibrateReport())
+            return true
+        }
         return false
     }
 

@@ -11,8 +11,10 @@ struct ClaudeProvider {
     private let home: String
     private let projectsDir: String
     private let claudeSessionsDir: String
+    private let coworkSessionsDir: String
     private let registryDir: String
     private let configPath: String
+    private let claudeEventsDir: String
 
     private static let liveCacheLock = NSLock()
     private static var cachedLiveSnapshot = LiveClaudeSnapshot()
@@ -24,17 +26,19 @@ struct ClaudeProvider {
         self.projectsDir = (homeDirectory as NSString).appendingPathComponent(".claude/projects")
         self.registryDir = (homeDirectory as NSString).appendingPathComponent(".claude/sessions")
         self.claudeSessionsDir = (homeDirectory as NSString).appendingPathComponent("Library/Application Support/Claude/claude-code-sessions")
+        self.coworkSessionsDir = (homeDirectory as NSString).appendingPathComponent("Library/Application Support/Claude/local-agent-mode-sessions")
         self.configPath = (homeDirectory as NSString).appendingPathComponent("Library/Application Support/Claude/config.json")
+        self.claudeEventsDir = (homeDirectory as NSString).appendingPathComponent("Library/Application Support/SessionIsland/claude-events")
     }
 
     var watchPaths: [String] {
-        var paths: [String] = [projectsDir, registryDir]
+        var paths: [String] = [projectsDir, registryDir, claudeEventsDir]
         let fm = FileManager.default
-        if fm.fileExists(atPath: claudeSessionsDir) {
-            paths.append(claudeSessionsDir)
-            if let subpaths = try? fm.subpathsOfDirectory(atPath: claudeSessionsDir) {
+        for base in [claudeSessionsDir, coworkSessionsDir] where fm.fileExists(atPath: base) {
+            paths.append(base)
+            if let subpaths = try? fm.subpathsOfDirectory(atPath: base) {
                 for rel in subpaths {
-                    let full = (claudeSessionsDir as NSString).appendingPathComponent(rel)
+                    let full = (base as NSString).appendingPathComponent(rel)
                     var isDir: ObjCBool = false
                     if fm.fileExists(atPath: full, isDirectory: &isDir), isDir.boolValue {
                         paths.append(full)
@@ -87,7 +91,14 @@ struct ClaudeProvider {
         let procStartVerified: Bool?
     }
 
-    private static let procStartFormatter: DateFormatter = {
+    private static let procStartFormatterUTC: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(secondsFromGMT: 0)
+        f.dateFormat = "EEE MMM d HH:mm:ss yyyy"
+        return f
+    }()
+    private static let procStartFormatterLocal: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.timeZone = TimeZone.current
@@ -111,15 +122,27 @@ struct ClaudeProvider {
             let kind = json["kind"] as? String
             if let kind, kind != "interactive" { continue }
 
-            // PID 复用防护：procStart（ctime 格式本地时间）与内核 pbi_start_tvsec 比对
+            // PID 复用防护：实测 Claude 写入的 procStart 为 UTC 时间，同时兼容本地时区与 startedAt，与内核 pbi_start_tvsec 比对
             var verified: Bool?
-            if let raw = json["procStart"] as? String {
-                let collapsed = raw.split(separator: " ", omittingEmptySubsequences: true).joined(separator: " ")
-                Self.procStartLock.lock()
-                let date = Self.procStartFormatter.date(from: collapsed)
-                Self.procStartLock.unlock()
-                if let date, let bsd = ProcessFDScanner.bsdInfo(pid: pidNum) {
-                    verified = abs(date.timeIntervalSince1970 - TimeInterval(bsd.startSeconds)) <= 2.0
+            if let bsd = ProcessFDScanner.bsdInfo(pid: pidNum) {
+                let bsdSec = TimeInterval(bsd.startSeconds)
+                if let raw = json["procStart"] as? String {
+                    let collapsed = raw.split(separator: " ", omittingEmptySubsequences: true).joined(separator: " ")
+                    Self.procStartLock.lock()
+                    let dateUTC = Self.procStartFormatterUTC.date(from: collapsed)
+                    let dateLocal = Self.procStartFormatterLocal.date(from: collapsed)
+                    Self.procStartLock.unlock()
+                    let matchUTC = dateUTC.map { abs($0.timeIntervalSince1970 - bsdSec) <= 3.0 } ?? false
+                    let matchLocal = dateLocal.map { abs($0.timeIntervalSince1970 - bsdSec) <= 3.0 } ?? false
+                    if dateUTC != nil || dateLocal != nil {
+                        verified = matchUTC || matchLocal
+                    }
+                }
+                if verified == nil {
+                    let startedSec = normalizeTimestampSeconds(json["startedAt"])
+                    if startedSec > 0 {
+                        verified = abs(startedSec - bsdSec) <= 10.0
+                    }
                 }
             }
             if verified == false { continue }
@@ -247,6 +270,107 @@ struct ClaudeProvider {
         return (Array(byId.values).sorted { $0.sortRankSec > $1.sortRankSec }, managed)
     }
 
+    // MARK: - P1-3b Hook 事件（~/Library/Application Support/SessionIsland/claude-events/<session_id>.json）
+
+    struct HookEvent {
+        let sessionId: String
+        let event: String
+        let waiting: Bool
+        let waitingFor: String?
+        let toolName: String?
+        let ts: TimeInterval
+    }
+
+    func loadHookEvents() -> [String: HookEvent] {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(atPath: claudeEventsDir) else { return [:] }
+        var map: [String: HookEvent] = [:]
+        for fn in files where fn.hasSuffix(".json") {
+            let full = (claudeEventsDir as NSString).appendingPathComponent(fn)
+            guard let json = ClaudeJSONCache.shared.object(at: full),
+                  let sid = (json["session_id"] as? String)?.nilIfEmpty,
+                  let event = (json["event"] as? String)?.nilIfEmpty else { continue }
+            let ts = normalizeTimestampSeconds(json["ts"])
+            let waiting = (json["waiting"] as? Bool) ?? false
+            let waitingFor = (json["waiting_for"] as? String)?.nilIfEmpty
+            let toolName = (json["tool_name"] as? String)?.nilIfEmpty
+            let entry = HookEvent(sessionId: sid, event: event, waiting: waiting, waitingFor: waitingFor, toolName: toolName, ts: ts)
+            if let prev = map[sid], prev.ts >= entry.ts { continue }
+            map[sid] = entry
+        }
+        return map
+    }
+
+    /// 校验 Hook waiting 事件是否仍然有效（R2：不靠时间窗口，而与真相源注册表/回合边沿交叉核对）
+    private func isHookWaitingActive(_ hook: HookEvent?, reg: RegistryEntry?, turnOpenSec: TimeInterval, lastTurnEdgeSec: TimeInterval) -> Bool {
+        guard let hook, hook.waiting else { return false }
+        // 若回合已在 hook 之后结束（lastTurnEdgeSec 晚于 hook），等待态已消除
+        if lastTurnEdgeSec > hook.ts + 1.0 { return false }
+        if let reg {
+            // 注册表进程存活：只要非 idle，或状态更新时间不晚于 hook 即有效
+            if reg.status != "idle" { return true }
+            return reg.updatedAtSec <= hook.ts + 1.0
+        }
+        // 无注册表时仅当桌面回合打开且 hook 在本回合内触发
+        return turnOpenSec > 0 && hook.ts >= turnOpenSec - 1.0
+    }
+
+    // MARK: - P1-6 Cowork 会话（local-agent-mode-sessions/<当前账号>/<org>/local_*.json）
+
+    struct CoworkRecord {
+        let sessionId: String
+        let cliSessionId: String?
+        let title: String?
+        let cwd: String?
+        let lastActivitySec: TimeInterval
+        let createdAtSec: TimeInterval
+        let isAgentCompleted: Bool
+        let turnOpenSec: TimeInterval
+        let lastTurnEdgeSec: TimeInterval
+        let lastFocusedSec: TimeInterval
+        let hasPendingPerms: Bool
+    }
+
+    func loadCoworkRecords(accountUuid: String?) -> [CoworkRecord] {
+        let fm = FileManager.default
+        // 严格按当前账号过滤，避免混入其他旧账号的历史记录
+        guard let accountUuid else { return [] }
+        let acctDir = (coworkSessionsDir as NSString).appendingPathComponent(accountUuid)
+        guard let orgs = try? fm.contentsOfDirectory(atPath: acctDir) else { return [] }
+
+        var byId: [String: CoworkRecord] = [:]
+        for org in orgs {
+            let orgDir = (acctDir as NSString).appendingPathComponent(org)
+            guard let files = try? fm.contentsOfDirectory(atPath: orgDir) else { continue }
+            for fileName in files where fileName.hasPrefix("local_") && fileName.hasSuffix(".json") {
+                let fullPath = (orgDir as NSString).appendingPathComponent(fileName)
+                guard let json = ClaudeJSONCache.shared.object(at: fullPath) else { continue }
+                if (json["isArchived"] as? Bool) == true { continue }
+                // P1-6：排除 sessionType == "agent"（对齐主进程 bka() 的 cowork 分支）
+                if (json["sessionType"] as? String) == "agent" { continue }
+
+                let sid = (json["sessionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                    ?? String(fileName.dropLast(5))
+                let rec = CoworkRecord(
+                    sessionId: sid,
+                    cliSessionId: (json["cliSessionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+                    title: (json["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+                    cwd: (json["cwd"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+                    lastActivitySec: normalizeTimestampSeconds(json["lastActivityAt"]),
+                    createdAtSec: normalizeTimestampSeconds(json["createdAt"]),
+                    isAgentCompleted: (json["isAgentCompleted"] as? Bool) ?? true,
+                    turnOpenSec: normalizeTimestampSeconds(json["turnOpenAt"]),
+                    lastTurnEdgeSec: normalizeTimestampSeconds(json["lastTurnEdgeAt"]),
+                    lastFocusedSec: normalizeTimestampSeconds(json["lastFocusedAt"]),
+                    hasPendingPerms: ((json["pendingToolPermissions"] as? [Any])?.isEmpty == false)
+                )
+                if let prev = byId[sid], prev.lastActivitySec >= rec.lastActivitySec { continue }
+                byId[sid] = rec
+            }
+        }
+        return Array(byId.values).sorted { $0.lastActivitySec > $1.lastActivitySec }
+    }
+
     // MARK: - 采集
 
     func collect(frontmostBundleId: String?, preferences: AppPreferences, includeIdleHistory: Bool) -> [SessionItem]? {
@@ -298,6 +422,8 @@ struct ClaudeProvider {
 
         let account = currentAccountUuid()
         let (records, managedCliIds) = hasSessionsDir ? loadDesktopRecords(accountUuid: account) : ([], [])
+        let coworkRecords = fm.fileExists(atPath: coworkSessionsDir) ? loadCoworkRecords(accountUuid: account) : []
+        let hookEvents = loadHookEvents()
 
         var results: [SessionItem] = []
         var matchedLiveTitles: Set<String> = []
@@ -312,6 +438,10 @@ struct ClaudeProvider {
         for rec in records {
             let reg = regByHost[rec.localSessionId] ?? rec.cliSessionId.flatMap { regBySession[$0] }
             if let reg { consumedRegistrySessions.insert(reg.sessionId) }
+
+            let hook = rec.cliSessionId.flatMap { hookEvents[$0] }
+                ?? hookEvents[rec.localSessionId]
+                ?? reg.flatMap { hookEvents[$0.sessionId] }
 
             let wsName = rec.cwd.flatMap { URL(fileURLWithPath: $0).lastPathComponent.nilIfEmpty }
             let rawTitle = rec.title ?? reg?.name ?? wsName ?? "Claude 会话"
@@ -339,6 +469,10 @@ struct ClaudeProvider {
                 reasons.append("desktop turnOpenAt set + Claude.app alive (no registry)")
             }
 
+            if isHookWaitingActive(hook, reg: reg, turnOpenSec: rec.turnOpenSec, lastTurnEdgeSec: rec.lastTurnEdgeSec), let hook {
+                waiting = true
+                reasons.append("hook event=\(hook.event) waitingFor=\(hook.waitingFor ?? "-")")
+            }
             if let needs = rec.needsUser, rec.lastFocusedSec < rec.lastTurnEdgeSec {
                 waiting = true
                 reasons.append("turnWrapUp.needsUser=\(needs.prefix(24)) & lastFocusedAt<lastTurnEdgeAt")
@@ -368,7 +502,7 @@ struct ClaudeProvider {
                 reasons.append("AX sidebar running")
             }
 
-            // 未读（推断，需 P1-5 校准）：回合边沿晚于最后聚焦且非运行
+            // 未读（推断，经 P1-5 校准）：回合边沿晚于最后聚焦且非运行
             var unread = false
             if !running && !waiting {
                 if rec.lastTurnEdgeSec > 0 && rec.lastTurnEdgeSec > rec.lastFocusedSec {
@@ -397,7 +531,7 @@ struct ClaudeProvider {
             let statusDetail = (rec.postSummary?["status_detail"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let needsAction = (rec.postSummary?["needs_action"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             var detailPreview: String?
-            if let wf = reg?.waitingFor, waiting {
+            if waiting, let wf = reg?.waitingFor ?? hook?.waitingFor {
                 detailPreview = "等待：\(wf)"
             } else if !needsAction.isEmpty {
                 detailPreview = TextSanitizer.cleanPreview(needsAction, maxLength: 85)
@@ -411,7 +545,7 @@ struct ClaudeProvider {
             let updatedSec = max(rec.turnOpenSec, rec.lastActivitySec, rec.lastTurnEdgeSec, rec.latestUserFrameSec, rec.createdAtSec)
             let lastUsedSec = max(updatedSec, rec.lastFocusedSec)
             let deepLink = phase == .waitingInput
-                ? "claude://code/needs-input?session=\(rec.localSessionId)"
+                ? "claude://code/needs-input?session=\(rec.localSessionId)&source=spotlight"
                 : "claude://code/continue?session=\(rec.localSessionId)&source=spotlight"
 
             results.append(
@@ -437,6 +571,92 @@ struct ClaudeProvider {
                     filterPageURL: "claude://code/needs-input?source=desktop_action",
                     fallbackWebURL: nil,
                     explain: reasons.isEmpty ? "desktop record idle" : reasons.joined(separator: "; "),
+                    hostPid: reg?.pid
+                )
+            )
+        }
+
+        // 3b. P1-6 Cowork 会话（当前账号下 local-agent-mode-sessions，已过滤归档与 sessionType == "agent"）
+        for cw in coworkRecords {
+            let reg = regByHost[cw.sessionId] ?? cw.cliSessionId.flatMap { regBySession[$0] }
+            if let reg { consumedRegistrySessions.insert(reg.sessionId) }
+            let hook = cw.cliSessionId.flatMap { hookEvents[$0] } ?? hookEvents[cw.sessionId]
+
+            var reasons: [String] = ["cowork"]
+            var running = false
+            var waiting = false
+
+            if let reg {
+                switch reg.status {
+                case "busy":
+                    running = true
+                    reasons.append("registry pid=\(reg.pid) status=busy")
+                case "waiting":
+                    waiting = true
+                    reasons.append("registry pid=\(reg.pid) status=waiting")
+                default:
+                    reasons.append("registry pid=\(reg.pid) status=\(reg.status)")
+                }
+            } else if claudeAppAlive && (cw.turnOpenSec > 0 || !cw.isAgentCompleted) {
+                running = true
+                reasons.append(cw.turnOpenSec > 0 ? "cowork turnOpenAt set" : "cowork isAgentCompleted=false")
+            }
+            if cw.hasPendingPerms {
+                waiting = true
+                reasons.append("cowork pendingToolPermissions")
+            }
+            if isHookWaitingActive(hook, reg: reg, turnOpenSec: cw.turnOpenSec, lastTurnEdgeSec: cw.lastTurnEdgeSec), let hook {
+                waiting = true
+                reasons.append("hook event=\(hook.event)")
+            }
+
+            var unread = false
+            if !running && !waiting && cw.lastTurnEdgeSec > 0 && cw.lastTurnEdgeSec > cw.lastFocusedSec {
+                unread = true
+                reasons.append("cowork lastTurnEdgeAt>lastFocusedAt")
+            }
+
+            let phase: SessionPhase
+            if waiting {
+                phase = .waitingInput
+            } else if running {
+                phase = .running
+            } else if unread {
+                phase = .completedUnread
+            } else if includeIdleHistory && idleKept < 25 {
+                idleKept += 1
+                phase = .idleRead
+            } else {
+                continue
+            }
+
+            let wsName = cw.cwd.flatMap { URL(fileURLWithPath: $0).lastPathComponent.nilIfEmpty }
+            let rawTitle = cw.title ?? reg?.name ?? wsName ?? "Claude Cowork"
+            let updatedSec = max(cw.turnOpenSec, cw.lastActivitySec, cw.lastTurnEdgeSec, cw.createdAtSec)
+            let lastUsedSec = max(updatedSec, cw.lastFocusedSec)
+            results.append(
+                SessionItem(
+                    key: "claude:cowork:\(cw.sessionId)",
+                    rawId: cw.sessionId,
+                    provider: .claude,
+                    title: TextSanitizer.cleanPreview(rawTitle, maxLength: 60),
+                    subtitle: ["Cowork", wsName].compactMap { $0 }.joined(separator: " · "),
+                    phase: phase,
+                    updatedAt: Date(timeIntervalSince1970: updatedSec),
+                    lastUsedAt: Date(timeIntervalSince1970: lastUsedSec),
+                    lastUserInputAt: nil,
+                    workspacePath: cw.cwd ?? reg?.cwd,
+                    projectId: nil,
+                    hostId: "cowork",
+                    stepCount: nil,
+                    subagentCount: 0,
+                    isCurrentlyFocusedInClient: false,
+                    isAutomation: false,
+                    isMarkedUnread: unread,
+                    deepLinkURL: nil,
+                    filterPageURL: "claude://code/needs-input?source=desktop_action",
+                    fallbackWebURL: nil,
+                    explain: reasons.joined(separator: "; "),
                     hostPid: reg?.pid
                 )
             )
@@ -481,11 +701,16 @@ struct ClaudeProvider {
         // 5. 纯 CLI 会话：以注册表为主键，只显示运行 / 等待（纯 CLI 无原生未读，不造未读）
         for reg in regBySession.values where !consumedRegistrySessions.contains(reg.sessionId) {
             if reg.entrypoint == "claude-desktop" && managedCliIds.contains(reg.sessionId) { continue }
+            let hook = hookEvents[reg.sessionId]
+            let hookWaiting = isHookWaitingActive(hook, reg: reg, turnOpenSec: 0, lastTurnEdgeSec: 0)
             let phase: SessionPhase
-            switch reg.status {
-            case "busy": phase = .running
-            case "waiting": phase = .waitingInput
-            default:
+            var cliExplain = "CLI registry pid=\(reg.pid) status=\(reg.status) entrypoint=\(reg.entrypoint ?? "-")"
+            if hookWaiting || reg.status == "waiting" {
+                phase = .waitingInput
+                if let hook, hookWaiting { cliExplain += "; hook=\(hook.event)" }
+            } else if reg.status == "busy" {
+                phase = .running
+            } else {
                 guard includeIdleHistory else { continue }
                 phase = .idleRead
             }
@@ -493,7 +718,7 @@ struct ClaudeProvider {
             let cwd = reg.cwd ?? tail?.cwd
             let wsName = cwd.flatMap { URL(fileURLWithPath: $0).lastPathComponent.nilIfEmpty }
             let title = reg.name ?? tail?.title ?? wsName ?? "Claude CLI 会话"
-            let detail = phase == .waitingInput ? reg.waitingFor.map { "等待：\($0)" } : tail?.preview
+            let detail = phase == .waitingInput ? (reg.waitingFor ?? hook?.waitingFor).map { "等待：\($0)" } : tail?.preview
             let updated = max(reg.updatedAtSec, tail?.lastEventSec ?? 0)
             let date = Date(timeIntervalSince1970: updated > 0 ? updated : Date().timeIntervalSince1970)
             results.append(
@@ -518,7 +743,7 @@ struct ClaudeProvider {
                     deepLinkURL: nil,
                     filterPageURL: nil,
                     fallbackWebURL: nil,
-                    explain: "CLI registry pid=\(reg.pid) status=\(reg.status) entrypoint=\(reg.entrypoint ?? "-")",
+                    explain: cliExplain,
                     hostPid: reg.pid
                 )
             )
@@ -1025,6 +1250,78 @@ struct ClaudeProvider {
             return nil
         }
         return dfs(1, "", tokens[0])
+    }
+
+    // MARK: - P1-5 校准工具（输出三源原始字段 + 推断 phase，供对照 Claude 侧栏验证）
+
+    func calibrateReport() -> String {
+        let account = currentAccountUuid()
+        let registry = loadRegistry()
+        var regByHost: [String: RegistryEntry] = [:]
+        var regBySession: [String: RegistryEntry] = [:]
+        for e in registry {
+            if let h = e.hostSessionId { regByHost[h] = e }
+            regBySession[e.sessionId] = e
+        }
+        let (records, _) = loadDesktopRecords(accountUuid: account)
+        let cowork = loadCoworkRecords(accountUuid: account)
+        let hooks = loadHookEvents()
+        let live = scanLiveClaudeWindow()
+        let collected = collect(frontmostBundleId: nil, preferences: AppPreferences.shared, includeIdleHistory: true) ?? []
+        let byRawId = Dictionary(uniqueKeysWithValues: collected.map { ($0.rawId, $0) })
+
+        let df = ISO8601DateFormatter()
+        func fmt(_ sec: TimeInterval) -> String {
+            sec > 0 ? df.string(from: Date(timeIntervalSince1970: sec)) : "-"
+        }
+
+        var lines: [String] = []
+        lines.append("=== SessionIsland --calibrate-claude ===")
+        lines.append("accountUuid (lastKnownAccountUuid only): \(account ?? "<none>")")
+        lines.append("registry(alive interactive): \(registry.count) | desktop(unarchived): \(records.count) | cowork: \(cowork.count) | hooks: \(hooks.count) | axSidebarRows: \(live.sidebarByTitle.count) | axMainAuth: \(live.mainPaneHasAuthButtons)")
+        lines.append("")
+
+        lines.append("--- Desktop Sessions (top 20) ---")
+        for rec in records.prefix(20) {
+            let reg = regByHost[rec.localSessionId] ?? rec.cliSessionId.flatMap { regBySession[$0] }
+            let hook = rec.cliSessionId.flatMap { hooks[$0] } ?? hooks[rec.localSessionId] ?? reg.flatMap { hooks[$0.sessionId] }
+            let rawTitle = rec.title ?? reg?.name ?? "<untitled>"
+            let norm = normalizeTitleForMatch(rawTitle)
+            let sb = live.sidebarByTitle[norm]
+            let item = byRawId[rec.localSessionId]
+            let phaseStr = item?.phase.rawValue ?? "filtered"
+            let explain = item?.explain ?? "-"
+            let regStr = reg.map { "pid=\($0.pid) \($0.status)/\($0.waitingFor ?? "-")" } ?? "none"
+            let hookStr = hook.map { "\($0.event)(waiting=\($0.waiting))" } ?? "none"
+            let axStr = sb.map { "w=\($0.isWaiting) r=\($0.isRunning) u=\($0.isUnread)" } ?? "none"
+            lines.append("[\(phaseStr.padding(toLength: 15, withPad: " ", startingAt: 0))] \(rec.localSessionId) | \(rawTitle.prefix(36))")
+            lines.append("    reg=\(regStr) | hook=\(hookStr) | ax=\(axStr)")
+            lines.append("    turnOpen=\(fmt(rec.turnOpenSec)) | turnEdge=\(fmt(rec.lastTurnEdgeSec)) | focused=\(fmt(rec.lastFocusedSec)) | needsUser=\(rec.needsUser ?? "-") | awaiting=\(rec.interruptedAwaitingPerson)")
+            lines.append("    explain: \(explain)")
+        }
+
+        if !cowork.isEmpty {
+            lines.append("")
+            lines.append("--- Cowork Sessions (\(cowork.count)) ---")
+            for cw in cowork.prefix(10) {
+                let item = byRawId[cw.sessionId]
+                lines.append("[\((item?.phase.rawValue ?? "filtered").padding(toLength: 15, withPad: " ", startingAt: 0))] \(cw.sessionId) | \((cw.title ?? "<untitled>").prefix(36)) | agentDone=\(cw.isAgentCompleted) | turnOpen=\(fmt(cw.turnOpenSec)) | explain=\(item?.explain ?? "-")")
+            }
+        }
+
+        let cliOnly = registry.filter { reg in
+            !records.contains(where: { $0.localSessionId == reg.hostSessionId || $0.cliSessionId == reg.sessionId })
+        }
+        if !cliOnly.isEmpty {
+            lines.append("")
+            lines.append("--- Pure CLI Sessions (\(cliOnly.count)) ---")
+            for reg in cliOnly {
+                let item = byRawId[reg.sessionId]
+                lines.append("[\((item?.phase.rawValue ?? "idleRead").padding(toLength: 15, withPad: " ", startingAt: 0))] \(reg.sessionId) | pid=\(reg.pid) status=\(reg.status) waitingFor=\(reg.waitingFor ?? "-") entrypoint=\(reg.entrypoint ?? "-")")
+            }
+        }
+
+        return lines.joined(separator: "\n")
     }
 }
 
