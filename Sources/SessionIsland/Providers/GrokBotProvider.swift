@@ -2,7 +2,7 @@ import AppKit
 import ApplicationServices
 import Foundation
 
-struct GrokBotProvider {
+struct GrokBotProvider: Sendable {
     private let persistenceDir: String
     private let enableLiveAX: Bool
 
@@ -350,7 +350,8 @@ struct GrokBotProvider {
                     isMarkedUnread: false,
                     deepLinkURL: nil,
                     filterPageURL: "grokbot://app/v1/sidebar?tab=overview",
-                    fallbackWebURL: nil
+                    fallbackWebURL: nil,
+                    explain: "AX sidebar live working=\(entry.isWorking) blocked=\(entry.isBlocked) unread=\(entry.isUnread)"
                 )
             )
         }

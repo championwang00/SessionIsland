@@ -2,7 +2,7 @@ import AppKit
 import ApplicationServices
 import Foundation
 
-struct AntigravityProvider {
+struct AntigravityProvider: Sendable {
     private let baseDir: String
     private let dbPath: String
     private let annotationsDir: String

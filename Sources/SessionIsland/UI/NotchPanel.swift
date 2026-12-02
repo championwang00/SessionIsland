@@ -906,9 +906,7 @@ final class IslandWindowController: NSObject, NSMenuDelegate {
                 guard monitor.presentationMode == .compact, !self.isDragging else { return }
                 motionState.isTransitioning = false
                 panel.ignoresMouseEvents = false
-                let strict = self.computeTargetFrame(monitor: monitor)
-                self.lastCompactFrame = strict
-                panel.setFrame(strict, display: true, animate: false)
+                self.applyStrictPanelFrame()
             }
         } else {
             // 始终处于 .compact：处理 activeUpdateBanner 出现/消失或计数变化造成的胶囊宽窄变化

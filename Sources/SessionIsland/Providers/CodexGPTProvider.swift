@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 
-struct CodexGPTProvider {
+struct CodexGPTProvider: Sendable {
     private let codexDir: String
     private let stateDBPath: String
     private let codexDBPath: String
@@ -239,6 +239,16 @@ struct CodexGPTProvider {
             let filterLink = isCloud ? "https://chatgpt.com/codex" : "codex://launch"
             let lastUsedSec = max(updatedSec, activitySec)
 
+            var catalogReasons: [String] = []
+            if pendingSuggestionIds.contains(threadId) { catalogReasons.append("pending suggestion") }
+            if activeTurn { catalogReasons.append("active_chat_turns") }
+            if cloudRunning { catalogReasons.append("chatgpt_async_status=\(entry.chatgptAsyncStatus ?? 0)") }
+            if autoRunning { catalogReasons.append("automation running") }
+            if !rawRunning && effectiveRunning { catalogReasons.append("running grace") }
+            if isElectronUnread { catalogReasons.append("electron-thread-read-state-v1") }
+            if inboxInfo != nil { catalogReasons.append("unread inbox") }
+            if autoInfo?.isUnread == true { catalogReasons.append("automation unread") }
+
             mergedByKey[key] = SessionItem(
                 key: key,
                 rawId: threadId,
@@ -259,7 +269,8 @@ struct CodexGPTProvider {
                 isMarkedUnread: isElectronUnread,
                 deepLinkURL: deepLink,
                 filterPageURL: filterLink,
-                fallbackWebURL: isCloud ? "https://chatgpt.com/c/\(threadId)" : nil
+                fallbackWebURL: isCloud ? "https://chatgpt.com/c/\(threadId)" : nil,
+                explain: catalogReasons.isEmpty ? "catalog idle" : catalogReasons.joined(separator: "; ")
             )
         }
 
@@ -287,7 +298,8 @@ struct CodexGPTProvider {
                 isMarkedUnread: false,
                 deepLinkURL: "codex://threads/\(threadId)",
                 filterPageURL: "codex://launch",
-                fallbackWebURL: nil
+                fallbackWebURL: nil,
+                explain: "unread inbox"
             )
         }
 

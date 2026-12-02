@@ -181,25 +181,90 @@ enum DiagnosticsCLI {
         }
         print("  [antigravity] dbChecked=\(agyChecked) islandActionable=\((byProvider[.antigravity] ?? []).count)")
 
-        // 3. Codex/GPT：对照 active_chat_turns（当宿主存活时）
+        // 3. Codex/GPT：对照 active_chat_turns + local_thread_catalog.chatgpt_async_status + automation_runs
         let codexDb = (home as NSString).appendingPathComponent(".codex/sqlite/codex.db")
+        let codexStateDb = (home as NSString).appendingPathComponent(".codex/state_5.sqlite")
         let codexHostAlive = !NSRunningApplication.runningApplications(withBundleIdentifier: SessionProviderKind.gpt.bundleIdentifier)
             .filter({ !$0.isTerminated }).isEmpty
             || !ProcessFDScanner.pids(named: ["codex", "codex-cli"]).isEmpty
         let codexIsland = Dictionary(uniqueKeysWithValues: (byProvider[.gpt] ?? []).map { ($0.rawId, $0) })
+
+        var hiddenCodexIds = Set<String>()
+        if FileManager.default.fileExists(atPath: codexStateDb),
+           let hRows = SQLiteReader.queryOptional(
+               path: codexStateDb,
+               sql: """
+               SELECT id FROM threads
+               WHERE archived != 0
+                  OR attached_thread_parent_id IS NOT NULL
+                  OR source LIKE '{"subagent":%'
+                  OR source = 'exec';
+               """
+           ) {
+            for r in hRows {
+                if let id = r["id"]?.stringValue, !id.isEmpty { hiddenCodexIds.insert(id) }
+            }
+        }
+
         var activeTurnsCount = 0
-        if codexHostAlive, FileManager.default.fileExists(atPath: codexDb),
-           let rows = SQLiteReader.queryOptional(path: codexDb, sql: "SELECT thread_id FROM active_chat_turns;") {
-            for row in rows {
-                guard let tid = row["thread_id"]?.stringValue, !tid.isEmpty else { continue }
-                activeTurnsCount += 1
-                let got = codexIsland[tid]?.phase
-                if got != .running && got != .waitingInput {
-                    mismatches.append("gpt \(tid): active_chat_turns present (host alive) but island=\(got?.rawValue ?? "none")")
+        var cloudRunningCount = 0
+        var autoRunningCount = 0
+        if FileManager.default.fileExists(atPath: codexDb) {
+            if codexHostAlive,
+               let rows = SQLiteReader.queryOptional(path: codexDb, sql: "SELECT thread_id FROM active_chat_turns;") {
+                for row in rows {
+                    guard let tid = row["thread_id"]?.stringValue, !tid.isEmpty, !hiddenCodexIds.contains(tid) else { continue }
+                    activeTurnsCount += 1
+                    let got = codexIsland[tid]?.phase
+                    if got != .running && got != .waitingInput {
+                        mismatches.append("gpt \(tid): active_chat_turns present (host alive) but island=\(got?.rawValue ?? "none")")
+                    }
+                }
+            }
+            if let cloudRows = SQLiteReader.queryOptional(
+                path: codexDb,
+                sql: """
+                SELECT thread_id, chatgpt_async_status
+                FROM local_thread_catalog
+                WHERE missing_candidate = 0
+                  AND chatgpt_async_status IS NOT NULL
+                  AND chatgpt_async_status != 0
+                  AND (thread_source IS NULL OR (thread_source NOT LIKE '{"subagent":%' AND thread_source != 'exec'));
+                """
+            ) {
+                for row in cloudRows {
+                    guard let tid = row["thread_id"]?.stringValue, !tid.isEmpty, !hiddenCodexIds.contains(tid) else { continue }
+                    cloudRunningCount += 1
+                    let st = row["chatgpt_async_status"]?.intValue ?? 0
+                    let got = codexIsland[tid]?.phase
+                    if got != .running && got != .waitingInput {
+                        mismatches.append("gpt \(tid): chatgpt_async_status=\(st) but island=\(got?.rawValue ?? "none")")
+                    }
+                }
+            }
+            if let autoRows = SQLiteReader.queryOptional(
+                path: codexDb,
+                sql: "SELECT thread_id, status FROM automation_runs ORDER BY updated_at DESC LIMIT 20;"
+            ) {
+                for row in autoRows {
+                    guard let tid = row["thread_id"]?.stringValue, !tid.isEmpty, !hiddenCodexIds.contains(tid) else { continue }
+                    let st = (row["status"]?.stringValue ?? "").uppercased()
+                    if st.contains("RUNNING") || st.contains("PROGRESS") || st.contains("PENDING") {
+                        autoRunningCount += 1
+                        let got = codexIsland[tid]?.phase
+                        if got != .running && got != .waitingInput {
+                            mismatches.append("gpt \(tid): automation_runs status=\(st) but island=\(got?.rawValue ?? "none")")
+                        }
+                    }
                 }
             }
         }
-        print("  [gpt        ] hostAlive=\(codexHostAlive) activeTurns=\(activeTurnsCount) islandActionable=\((byProvider[.gpt] ?? []).count)")
+        print("  [gpt        ] hostAlive=\(codexHostAlive) activeTurns=\(activeTurnsCount) cloudRunning=\(cloudRunningCount) autoRunning=\(autoRunningCount) islandActionable=\((byProvider[.gpt] ?? []).count)")
+
+        // 全端 explain 完整性校验：所有 actionable 条目均须提供非空判定依据
+        for it in items where (it.explain ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            mismatches.append("\(it.provider.rawValue) \(it.rawId): missing explain")
+        }
 
         // 4. Grok Bot：检查基础采集可用且无崩溃
         let grokCount = (byProvider[.grokBot] ?? []).count

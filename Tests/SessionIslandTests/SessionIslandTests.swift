@@ -271,7 +271,9 @@ final class SessionIslandTests: XCTestCase {
             "CREATE TABLE active_chat_turns (thread_id TEXT, observed_at_ms REAL);",
             "CREATE TABLE live_visualization_suggestions (thread_id TEXT, status TEXT);",
             "CREATE TABLE inbox_items (title TEXT, description TEXT, thread_id TEXT, created_at REAL, read_at REAL);",
-            "CREATE TABLE automation_runs (thread_id TEXT, status TEXT, read_at REAL, thread_title TEXT, inbox_title TEXT, inbox_summary TEXT, updated_at REAL);"
+            "CREATE TABLE automation_runs (thread_id TEXT, status TEXT, read_at REAL, thread_title TEXT, inbox_title TEXT, inbox_summary TEXT, updated_at REAL);",
+            "INSERT INTO local_thread_catalog_hosts VALUES ('chatgpt:cloud', 'chatgpt');",
+            "INSERT INTO local_thread_catalog VALUES ('chatgpt:cloud', 'cloud-async-1', '云端异步任务', NULL, 'cloud', 3, \(nowSec), 0, NULL);"
         ])
 
         let providerAlive = CodexGPTProvider(homeDirectory: tempHome.path, assumeHostAliveForTesting: true)
@@ -279,6 +281,8 @@ final class SessionIslandTests: XCTestCase {
         let aliveById = Dictionary(uniqueKeysWithValues: aliveItems.map { ($0.rawId, $0) })
         XCTAssertEqual(aliveById["th-open"]?.phase, .running)
         XCTAssertEqual(aliveById["th-done"]?.phase, .idleRead)
+        XCTAssertEqual(aliveById["cloud-async-1"]?.phase, .running)
+        XCTAssertEqual(aliveById["cloud-async-1"]?.explain?.contains("chatgpt_async_status=3"), true)
 
         // 宿主退出后，不再误判 running（A3）
         ViewReceiptStore.shared.clearRunning(key: "gpt:th-open")

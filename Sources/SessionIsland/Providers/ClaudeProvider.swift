@@ -7,7 +7,7 @@ import Foundation
 /// 2. 桌面会话记录 `claude-code-sessions/<当前账号>/<org>/local_*.json`：标题、归档、turnOpenAt、lastTurnEdgeAt/lastFocusedAt（未读推断）、turnWrapUp.needsUser
 /// 3. CLI 转录 `~/.claude/projects/**/<sessionId>.jsonl`：仅作预览文本与纯 CLI 会话标题兜底，绝不用于判定运行
 /// 另：Claude.app 侧栏 AX（只读）作为待处理 / 未读的兜底（P1-3 c）
-struct ClaudeProvider {
+struct ClaudeProvider: Sendable {
     private let home: String
     private let projectsDir: String
     private let claudeSessionsDir: String

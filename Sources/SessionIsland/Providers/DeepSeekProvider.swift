@@ -1,6 +1,6 @@
 import Foundation
 
-struct DeepSeekProvider {
+struct DeepSeekProvider: Sendable {
     private let dshDir: String
     private let workspaceJSONPath: String
     private let projCacheSessionsDir: String
