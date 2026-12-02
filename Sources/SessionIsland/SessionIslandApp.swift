@@ -5,6 +5,9 @@ import Foundation
 struct SessionIslandMain {
     static func main() {
         let args = CommandLine.arguments
+        if DiagnosticsCLI.handle(args) {
+            return
+        }
         if args.contains("--dump-sessions") || args.contains("--dump-recent") {
             let items = args.contains("--dump-recent")
                 ? SessionMonitor.dumpRecentSessionsSync()
@@ -48,5 +51,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         IslandWindowController.shared.teardown()
         monitor.stop()
+        ViewReceiptStore.shared.flush()
     }
 }

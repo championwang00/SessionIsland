@@ -198,20 +198,21 @@ struct DeepSeekProvider {
         return meta
     }
 
+    /// R5：不再对 session.lock 做 flock 探测；改用 libproc 读取 DeepSeek 进程当前打开的 session.lock 路径
+    /// 目录名形如 `session-<uuid>`，projcache 文件名为 `<uuid>.json`，两种 key 都登记
     private func buildSessionLockMap() -> [String: Bool] {
-        let fm = FileManager.default
-        guard let projectDirs = try? fm.contentsOfDirectory(atPath: rawSessionsDir) else {
-            return [:]
-        }
+        let open = ProcessFDScanner.openFiles(
+            bundleIdentifier: SessionProviderKind.deepseek.bundleIdentifier,
+            fallbackAppPath: SessionProviderKind.deepseek.appPath,
+            underDirectory: rawSessionsDir,
+            suffix: "/session.lock"
+        )
         var map: [String: Bool] = [:]
-        for pDir in projectDirs {
-            let pFull = (rawSessionsDir as NSString).appendingPathComponent(pDir)
-            guard let sessionDirs = try? fm.contentsOfDirectory(atPath: pFull) else { continue }
-            for sDir in sessionDirs {
-                let lockFile = ((pFull as NSString).appendingPathComponent(sDir) as NSString).appendingPathComponent("session.lock")
-                if fm.fileExists(atPath: lockFile) {
-                    map[sDir] = FileLockProbe.isLockedByAnotherProcess(atPath: lockFile)
-                }
+        for path in open {
+            let dirName = ((path as NSString).deletingLastPathComponent as NSString).lastPathComponent
+            map[dirName] = true
+            if dirName.hasPrefix("session-") {
+                map[String(dirName.dropFirst("session-".count))] = true
             }
         }
         return map

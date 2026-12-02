@@ -1,47 +1,32 @@
 import Foundation
 import Darwin
 
+/// 文件元数据与尾部读取工具。
+/// R5：已彻底移除对客户端锁文件的 flock 抢占式探测；「谁持有会话锁」改由 `ProcessFDScanner`（libproc）只读判定。
 enum FileLockProbe {
-    private typealias FlockFunc = @convention(c) (Int32, Int32) -> Int32
+    struct StatInfo: Equatable, Hashable {
+        let inode: UInt64
+        let size: Int64
+        let mtimeNs: Int64
 
-    private static let flockCall: FlockFunc? = {
-        guard let sym = Darwin.dlsym(UnsafeMutableRawPointer(bitPattern: -2), "flock") else {
-            return nil
+        var mtime: Date {
+            Date(timeIntervalSince1970: TimeInterval(mtimeNs) / 1_000_000_000)
         }
-        return unsafeBitCast(sym, to: FlockFunc.self)
-    }()
+    }
 
-    /// 非阻塞检测文件是否正在被其他进程持有 flock 排他/共享锁
-    static func isLockedByAnotherProcess(atPath path: String) -> Bool {
-        guard FileManager.default.fileExists(atPath: path),
-              let flockFn = flockCall else {
-            return false
-        }
-        let fd = Darwin.open(path, O_RDONLY | O_NONBLOCK)
-        if fd < 0 {
-            return false
-        }
-        defer {
-            Darwin.close(fd)
-        }
-
-        let res = flockFn(fd, LOCK_EX | LOCK_NB)
-        if res == 0 {
-            _ = flockFn(fd, LOCK_UN)
-            return false
-        }
-        return errno == EWOULDBLOCK || errno == EAGAIN
+    /// 单次 stat() 取 inode/size/mtime（纳秒），避免 FileManager.attributesOfItem 构造整张属性字典
+    static func statInfo(_ path: String) -> StatInfo? {
+        var st = stat()
+        guard stat(path, &st) == 0 else { return nil }
+        let ns = Int64(st.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(st.st_mtimespec.tv_nsec)
+        return StatInfo(inode: UInt64(st.st_ino), size: Int64(st.st_size), mtimeNs: ns)
     }
 
     static func modificationDate(of path: String) -> Date? {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-              let date = attrs[.modificationDate] as? Date else {
-            return nil
-        }
-        return date
+        statInfo(path)?.mtime
     }
 
-    /// 仅读取文件尾部指定字节数，适合大体积 jsonl 实时检测
+    /// 仅读取文件尾部指定字节数，适合大体积 jsonl 实时检测（UTF-8 安全）
     static func readTail(path: String, maxBytes: Int = 16_384) -> String? {
         guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
         defer { try? handle.close() }

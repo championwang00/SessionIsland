@@ -65,6 +65,17 @@ struct AntigravityProvider {
 
         let waitingPermissionIds = scanLivePermissionWindows(parentBySubId: parentBySubId)
 
+        // R5：每轮只用 libproc 扫一次 Antigravity 进程（含 language_server）打开的 presence/*.lock，零锁竞争
+        let openPresenceLocks = ProcessFDScanner.openFiles(
+            bundleIdentifier: SessionProviderKind.antigravity.bundleIdentifier,
+            fallbackAppPath: SessionProviderKind.antigravity.appPath,
+            underDirectory: presenceDir,
+            suffix: ".lock"
+        )
+        let presenceLockedIds = Set(openPresenceLocks.map {
+            (($0 as NSString).lastPathComponent as NSString).deletingPathExtension
+        })
+
         let receiptStore = ViewReceiptStore.shared
         let isClientFrontmost = (frontmostBundleId == SessionProviderKind.antigravity.bundleIdentifier)
 
@@ -107,8 +118,7 @@ struct AntigravityProvider {
             let rawProjectId = row["project_id"]?.stringValue
             let projectId = (rawProjectId?.isEmpty == true || rawProjectId == "outside-of-project") ? nil : rawProjectId
 
-            let lockPath = (presenceDir as NSString).appendingPathComponent("\(cid).lock")
-            let isPresenceLocked = FileLockProbe.isLockedByAnotherProcess(atPath: lockPath)
+            let isPresenceLocked = presenceLockedIds.contains(cid)
 
             let key = "antigravity:\(cid)"
 

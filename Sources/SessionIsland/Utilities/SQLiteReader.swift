@@ -156,6 +156,7 @@ enum SQLiteReader {
 
 enum DateParser {
     private static let lock = NSLock()
+    private static var cache: [String: Date] = [:]
 
     private static let isoFractional: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -170,19 +171,105 @@ enum DateParser {
     }()
 
     /// 解析如 "2026-12-02 04:15:10.383667+00:00" 或标准 RFC3339 时间戳
+    /// C3：先走手写快速路径（固定格式，无锁无 Formatter），失败再按字符串缓存走 ISO8601DateFormatter
     static func parseTimestamp(_ raw: String?) -> Date? {
-        guard var s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else {
+        guard let raw, !raw.isEmpty else { return nil }
+        if raw.hasPrefix("0001-01-01") { return nil }
+        if let fast = fastParse(raw) { return fast }
+
+        lock.lock()
+        if let hit = cache[raw] {
+            lock.unlock()
+            return hit
+        }
+        lock.unlock()
+        let parsed = slowParse(raw)
+        if let parsed {
+            lock.lock()
+            if cache.count > 4096 { cache.removeAll(keepingCapacity: true) }
+            cache[raw] = parsed
+            lock.unlock()
+        }
+        return parsed
+    }
+
+    /// 固定格式 `YYYY-MM-DD[ T]HH:MM:SS[.f{1,9}][Z|±HH:MM|±HHMM]` 的手写解析
+    static func fastParse(_ s: String) -> Date? {
+        var utf8 = Array(s.utf8)
+        while let last = utf8.last, last == 0x20 || last == 0x0A || last == 0x0D || last == 0x09 { utf8.removeLast() }
+        let n = utf8.count
+        guard n >= 19 else { return nil }
+        func digits(_ start: Int, _ len: Int) -> Int? {
+            var v = 0
+            for i in start..<(start + len) {
+                let c = utf8[i]
+                guard c >= 0x30 && c <= 0x39 else { return nil }
+                v = v * 10 + Int(c - 0x30)
+            }
+            return v
+        }
+        guard utf8[4] == 0x2D, utf8[7] == 0x2D, (utf8[10] == 0x20 || utf8[10] == 0x54),
+              utf8[13] == 0x3A, utf8[16] == 0x3A,
+              let year = digits(0, 4), let month = digits(5, 2), let day = digits(8, 2),
+              let hour = digits(11, 2), let minute = digits(14, 2), let second = digits(17, 2),
+              (1...12).contains(month), (1...31).contains(day), hour < 24, minute < 60, second < 61 else {
             return nil
         }
-        if s.hasPrefix("0001-01-01") {
-            return nil
+        var idx = 19
+        var frac: Double = 0
+        if idx < n, utf8[idx] == 0x2E {
+            idx += 1
+            var scale = 0.1
+            var any = false
+            while idx < n, utf8[idx] >= 0x30, utf8[idx] <= 0x39 {
+                frac += Double(utf8[idx] - 0x30) * scale
+                scale /= 10
+                idx += 1
+                any = true
+            }
+            if !any { return nil }
         }
-        // 将空格分隔转为 'T' 以兼容 ISO8601DateFormatter
+        var offsetSec = 0
+        if idx < n {
+            let c = utf8[idx]
+            if c == 0x5A || c == 0x7A { // Z
+                idx += 1
+            } else if c == 0x2B || c == 0x2D { // + / -
+                let sign = (c == 0x2B) ? 1 : -1
+                idx += 1
+                guard idx + 2 <= n, let oh = digits(idx, 2) else { return nil }
+                idx += 2
+                var om = 0
+                if idx < n, utf8[idx] == 0x3A { idx += 1 }
+                if idx + 2 <= n, let m = digits(idx, 2) {
+                    om = m
+                    idx += 2
+                }
+                offsetSec = sign * (oh * 3600 + om * 60)
+            } else {
+                return nil
+            }
+        }
+        guard idx == n else { return nil }
+        // days from civil (Howard Hinnant)
+        let y = month <= 2 ? year - 1 : year
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = y - era * 400
+        let mp = (month + 9) % 12
+        let doy = (153 * mp + 2) / 5 + day - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        let days = era * 146_097 + doe - 719_468
+        let epoch = Double(days * 86_400 + hour * 3600 + minute * 60 + second - offsetSec) + frac
+        return Date(timeIntervalSince1970: epoch)
+    }
+
+    private static func slowParse(_ raw: String) -> Date? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
         if s.count >= 19, s[s.index(s.startIndex, offsetBy: 10)] == " " {
             let idx = s.index(s.startIndex, offsetBy: 10)
             s.replaceSubrange(idx...idx, with: "T")
         }
-        // 处理超过3位或不定长的小数秒：截断为毫秒 3 位，或者直接剥离后加回小数秒
         var fractionalSeconds: TimeInterval = 0
         if let dotIdx = s.firstIndex(of: ".") {
             let afterDot = s.index(after: dotIdx)
