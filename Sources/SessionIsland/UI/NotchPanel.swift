@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import QuartzCore
 import SwiftUI
 
 /// 实时液态动效状态模型：驱动单一黑盒外壳尺寸、贴顶/自由几何形变、果冻脉冲与过渡挂载状态
@@ -242,6 +243,11 @@ final class IslandWindowController: NSObject, NSMenuDelegate {
     private var globalClickMonitor: Any?
     private var screenObserver: NSObjectProtocol?
     private var cachedScreens: [NSScreen] = []
+    private var cachedScreenGeometries: [ScreenGeometry] = []
+
+    private var dragDisplayLink: CADisplayLink?
+    private var pendingDragStageFrame: NSRect?
+    private var dragShrinkTask: Task<Void, Never>?
 
     private var isDragging = false
     private var isMagneticallySnapped = false
@@ -269,7 +275,7 @@ final class IslandWindowController: NSObject, NSMenuDelegate {
 
     func setup(monitor: SessionMonitor) {
         self.monitor = monitor
-        self.cachedScreens = NSScreen.screens
+        refreshScreenGeometries()
         let initialSize = targetSize(for: monitor)
         let motion = IslandMotionState(
             dockProgress: preferences.isFlushWithScreenTop ? 1.0 : 0.0,
@@ -294,7 +300,9 @@ final class IslandWindowController: NSObject, NSMenuDelegate {
         expandTightenTask?.cancel()
         bannerTightenTask?.cancel()
         dragTightenTask?.cancel()
+        dragShrinkTask?.cancel()
         squishRecoveryTask?.cancel()
+        stopDragDisplayLink()
 
         if let m = globalMouseMoveMonitor { NSEvent.removeMonitor(m); globalMouseMoveMonitor = nil }
         if let m = globalClickMonitor { NSEvent.removeMonitor(m); globalClickMonitor = nil }
@@ -376,14 +384,51 @@ final class IslandWindowController: NSObject, NSMenuDelegate {
 
         self.panel = panel
         self.hostingView = hosting
+        writeGeometrySnapshot(panelFrame: panel.frame)
     }
 
-    private func compactTargetSize(for monitor: SessionMonitor) -> CGSize {
-        if monitor.activeUpdateBanner != nil {
-            return CGSize(width: 288, height: 30)
+    private func refreshScreenGeometries() {
+        let screens = NSScreen.screens
+        cachedScreens = screens
+        cachedScreenGeometries = screens.map { ScreenGeometry(screen: $0) }
+    }
+
+    private func screenGeometry(for screen: NSScreen) -> ScreenGeometry {
+        if let idx = cachedScreens.firstIndex(where: { $0 === screen }), idx < cachedScreenGeometries.count {
+            return cachedScreenGeometries[idx]
         }
-        let hasItems = monitor.totalAttentionCount > 0
-        return CGSize(width: hasItems ? 208 : 142, height: 30)
+        return ScreenGeometry(screen: screen)
+    }
+
+    private func compactTargetSize(for monitor: SessionMonitor, on screen: NSScreen? = nil) -> CGSize {
+        let baseWidth: CGFloat
+        if monitor.activeUpdateBanner != nil {
+            baseWidth = 288
+        } else {
+            let hasItems = monitor.totalAttentionCount > 0
+            baseWidth = hasItems ? 208 : 142
+        }
+        var width = baseWidth
+        var height: CGFloat = 30
+
+        // P2-5：刘海屏贴顶态适配（宽度 ≥ 刘海宽 + 两侧耳朵，高度对齐 safeAreaInsets.top；非刘海屏保持现状）
+        if preferences.isFlushWithScreenTop {
+            let targetScreen = screen ?? currentAnchorScreen()
+            let geom = screenGeometry(for: targetScreen)
+            if geom.hasNotch {
+                width = max(baseWidth, ceil(geom.notchWidth + 120))
+                height = max(30, ceil(geom.safeAreaTop))
+            }
+        }
+        return CGSize(width: width, height: height)
+    }
+
+    private func currentAnchorScreen() -> NSScreen {
+        if preferences.hasCustomFloatingPosition {
+            return screenContaining(point: NSPoint(x: preferences.floatingMidX, y: preferences.floatingTopY - 12))
+                ?? preferredDefaultScreen()
+        }
+        return preferredDefaultScreen()
     }
 
     private func targetSize(for monitor: SessionMonitor) -> CGSize {
@@ -451,6 +496,33 @@ final class IslandWindowController: NSObject, NSMenuDelegate {
         if !framesApproximatelyEqual(panel.frame, target) {
             panel.setFrame(target, display: true, animate: false)
         }
+        writeGeometrySnapshot(panelFrame: panel.frame)
+    }
+
+    private func writeGeometrySnapshot(panelFrame: NSRect) {
+        guard let motionState, let monitor else { return }
+        let snap = IslandGeometrySnapshot(
+            pid: ProcessInfo.processInfo.processIdentifier,
+            panelWidth: Double(panelFrame.width),
+            panelHeight: Double(panelFrame.height),
+            stageWidth: Double(motionState.stageSize.width),
+            stageHeight: Double(motionState.stageSize.height),
+            isExpanded: monitor.presentationMode == .expanded,
+            isDragging: isDragging,
+            updatedAt: ISO8601DateFormatter().string(from: Date())
+        )
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
+        let dir = appSupport.appendingPathComponent("SessionIsland", isDirectory: true)
+        let url = dir.appendingPathComponent("geometry_status.json")
+        DispatchQueue.global(qos: .utility).async {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            if let data = try? encoder.encode(snap) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
     }
 
     private func framesApproximatelyEqual(_ lhs: NSRect, _ rhs: NSRect) -> Bool {
@@ -478,6 +550,7 @@ final class IslandWindowController: NSObject, NSMenuDelegate {
             expandTightenTask?.cancel()
             bannerTightenTask?.cancel()
             dragTightenTask?.cancel()
+            dragShrinkTask?.cancel()
 
             guard let panel, let monitor, let motionState else { return }
             panel.ignoresMouseEvents = false
@@ -496,9 +569,7 @@ final class IslandWindowController: NSObject, NSMenuDelegate {
             if monitor.presentationMode != .compact {
                 monitor.presentationMode = .compact
             }
-            motionState.isContentExpanded = false
             motionState.isTransitioning = false
-            motionState.stageSize = compactSize
 
             let mouseLoc = NSEvent.mouseLocation
             let startScreen = screenContaining(point: mouseLoc) ?? preferredDefaultScreen()
@@ -506,7 +577,6 @@ final class IslandWindowController: NSObject, NSMenuDelegate {
 
             let topCenter: NSPoint
             if wasExpanded {
-                // 从 412×412 收缩瞬间将小胶囊对齐到当前鼠标指针下，确保直接跟手绝不跳飞
                 topCenter = NSPoint(
                     x: round(mouseLoc.x),
                     y: round(min(sFrame.maxY, mouseLoc.y + 15))
@@ -525,18 +595,88 @@ final class IslandWindowController: NSObject, NSMenuDelegate {
                 width: round(compactSize.width + dragCanvasPadX * 2),
                 height: round(compactSize.height + dragCanvasPadBottom)
             )
-            panel.setFrame(dragCanvas, display: true, animate: false)
-            panel.resetDragOriginToCurrentFrame(stageTopCenter: topCenter)
 
-            if distAtStart > 28.0 && motionState.dockProgress > 0.01 {
-                withAnimation(.spring(response: 0.22, dampingFraction: 0.80)) {
-                    motionState.dockProgress = 0.0
+            if wasExpanded {
+                // P2-5：从展开态进入拖拽时，先在旧画布内 0.12s 平滑收缩 stageSize，再切 dragCanvas 避免「跳一下」
+                withAnimation(.easeOut(duration: 0.12)) {
+                    motionState.isContentExpanded = false
+                    motionState.stageSize = compactSize
+                    if distAtStart > 28.0 {
+                        motionState.dockProgress = 0.0
+                    }
+                }
+                dragShrinkTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    guard !Task.isCancelled, let self, self.isDragging, let panel = self.panel else { return }
+                    let curMouse = NSEvent.mouseLocation
+                    let curScreen = self.screenContaining(point: curMouse) ?? self.preferredDefaultScreen()
+                    let alignedCenter = NSPoint(
+                        x: round(curMouse.x),
+                        y: round(min(curScreen.frame.maxY, curMouse.y + 15))
+                    )
+                    let nextCanvas = NSRect(
+                        x: round(alignedCenter.x - (compactSize.width + self.dragCanvasPadX * 2) * 0.5),
+                        y: round(alignedCenter.y - (compactSize.height + self.dragCanvasPadBottom)),
+                        width: round(compactSize.width + self.dragCanvasPadX * 2),
+                        height: round(compactSize.height + self.dragCanvasPadBottom)
+                    )
+                    panel.setFrame(nextCanvas, display: true, animate: false)
+                    panel.resetDragOriginToCurrentFrame(stageTopCenter: alignedCenter)
+                }
+            } else {
+                motionState.isContentExpanded = false
+                motionState.stageSize = compactSize
+                panel.setFrame(dragCanvas, display: true, animate: false)
+                panel.resetDragOriginToCurrentFrame(stageTopCenter: topCenter)
+
+                if distAtStart > 28.0 && motionState.dockProgress > 0.01 {
+                    withAnimation(.spring(response: 0.22, dampingFraction: 0.80)) {
+                        motionState.dockProgress = 0.0
+                    }
                 }
             }
+
+            startDragDisplayLink()
+        } else {
+            dragShrinkTask?.cancel()
+            dragShrinkTask = nil
+            stopDragDisplayLink()
         }
     }
 
+    /// P2-5：启动 NSView.displayLink 将拖拽位移合并到当前显示器真实刷新率（60Hz / 165Hz 自动切换）
+    private func startDragDisplayLink() {
+        stopDragDisplayLink()
+        guard let view = hostingView else { return }
+        let link = view.displayLink(target: self, selector: #selector(onDragDisplayLinkTick(_:)))
+        link.add(to: .main, forMode: .common)
+        dragDisplayLink = link
+    }
+
+    private func stopDragDisplayLink() {
+        dragDisplayLink?.invalidate()
+        dragDisplayLink = nil
+        pendingDragStageFrame = nil
+    }
+
+    @objc private func onDragDisplayLinkTick(_ link: CADisplayLink) {
+        guard isDragging, let proposed = pendingDragStageFrame else { return }
+        pendingDragStageFrame = nil
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        applyDragFrameSynced(proposedStageFrame: proposed)
+        CATransaction.commit()
+    }
+
     private func handleDragMoved(proposedStageFrame: NSRect) {
+        // P2-5：高频 mouseDragged 只合批记录目标 frame，由 displayLink 节拍统一提交，消除与 SwiftUI 弹簧的 1 帧错位
+        pendingDragStageFrame = proposedStageFrame
+        if dragDisplayLink == nil {
+            applyDragFrameSynced(proposedStageFrame: proposedStageFrame)
+        }
+    }
+
+    private func applyDragFrameSynced(proposedStageFrame: NSRect) {
         guard let motionState else { return }
 
         let mouseLoc = NSEvent.mouseLocation
@@ -618,6 +758,9 @@ final class IslandWindowController: NSObject, NSMenuDelegate {
     }
 
     private func snapAndSavePosition(from draggedStageFrame: NSRect) {
+        stopDragDisplayLink()
+        dragShrinkTask?.cancel()
+        dragShrinkTask = nil
         lastDragEndedAt = Date()
         squishRecoveryTask?.cancel()
         isSnapImpactActive = false
@@ -627,8 +770,9 @@ final class IslandWindowController: NSObject, NSMenuDelegate {
         let targetScreen = (isMagneticallySnapped ? screenContaining(point: mouseLoc) : nil)
             ?? screenContaining(point: center)
             ?? preferredDefaultScreen()
-        let sFrame = targetScreen.frame
-        let vFrame = targetScreen.visibleFrame
+        let geom = screenGeometry(for: targetScreen)
+        let sFrame = geom.frame
+        let vFrame = geom.visibleFrame
 
         let topDistToScreenTop = abs(draggedStageFrame.maxY - sFrame.maxY)
         let topDistToMenuBottom = abs(draggedStageFrame.maxY - vFrame.maxY)
@@ -638,7 +782,8 @@ final class IslandWindowController: NSObject, NSMenuDelegate {
         if isMagneticallySnapped || topDistToScreenTop <= 20 {
             snappedTopY = sFrame.maxY
             isFlushTop = true
-        } else if topDistToMenuBottom <= 20 && vFrame.maxY < sFrame.maxY {
+        } else if geom.menuBarHeight > 0.5 && topDistToMenuBottom <= 20 {
+            // 仅在存在菜单栏的屏幕上吸附菜单栏底（副屏 menuBarHeight == 0 显式跳过）
             snappedTopY = vFrame.maxY
             isFlushTop = false
         } else {
@@ -890,7 +1035,7 @@ final class IslandWindowController: NSObject, NSMenuDelegate {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.cachedScreens = NSScreen.screens
+                self?.refreshScreenGeometries()
                 self?.applyStrictPanelFrame()
             }
         }

@@ -237,7 +237,6 @@ final class SessionMonitor: ObservableObject {
         }
     }
     @Published var isPinned: Bool = false
-    @Published var isHoveringIsland: Bool = false
     @Published var showSettings: Bool = false
     @Published var statusFilter: StatusFilter = .allAttention {
         didSet {
@@ -271,8 +270,6 @@ final class SessionMonitor: ObservableObject {
 
     private var pollTimer: Timer?
     private var bannerDismissTask: Task<Void, Never>?
-    private var hoverExpandTask: Task<Void, Never>?
-    private var hoverCollapseTask: Task<Void, Never>?
     private var fileEventHub: FileEventHub?
     private var queuedDirtyProviders: Set<SessionProviderKind> = []
     private var queuedFullRefresh = false
@@ -661,7 +658,6 @@ final class SessionMonitor: ObservableObject {
     }
 
     func expand() {
-        hoverCollapseTask?.cancel()
         if presentationMode != .expanded {
             presentationMode = .expanded
             refreshNow()
@@ -672,32 +668,6 @@ final class SessionMonitor: ObservableObject {
         if isPinned && !force { return }
         showSettings = false
         presentationMode = .compact
-    }
-
-    func setHovering(_ hovering: Bool) {
-        isHoveringIsland = hovering
-        if hovering {
-            hoverCollapseTask?.cancel()
-            guard preferences.expandOnHover else { return }
-            if presentationMode == .compact {
-                hoverExpandTask?.cancel()
-                hoverExpandTask = Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: 75_000_000)
-                    guard !Task.isCancelled, let self, self.isHoveringIsland else { return }
-                    self.expand()
-                }
-            }
-        } else {
-            hoverExpandTask?.cancel()
-            if presentationMode == .expanded && !isPinned && !showSettings {
-                hoverCollapseTask?.cancel()
-                hoverCollapseTask = Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: 220_000_000)
-                    guard !Task.isCancelled, let self, !self.isHoveringIsland else { return }
-                    self.collapse()
-                }
-            }
-        }
     }
 
     func openSession(_ item: SessionItem) {

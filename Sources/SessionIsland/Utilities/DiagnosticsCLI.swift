@@ -28,6 +28,9 @@ enum DiagnosticsCLI {
         if args.contains("--selftest") {
             exit(runFiveProviderSelftest() ? 0 : 1)
         }
+        if args.contains("--check-geometry") {
+            exit(checkGeometryR3() ? 0 : 1)
+        }
         return false
     }
 
@@ -254,5 +257,51 @@ enum DiagnosticsCLI {
             }
             return false
         }
+    }
+
+    // MARK: - R3 几何零像素误差自检（CGWindowListCopyWindowInfo vs stageSize）
+
+    private static func checkGeometryR3() -> Bool {
+        print("=== SessionIsland --check-geometry (R3) ===")
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
+        let snapURL = appSupport.appendingPathComponent("SessionIsland/geometry_status.json")
+        guard let data = try? Data(contentsOf: snapURL),
+              let snap = try? JSONDecoder().decode(IslandGeometrySnapshot.self, from: data) else {
+            print("FAIL: missing or invalid \(snapURL.path)")
+            return false
+        }
+
+        let options: CGWindowListOption = [.optionOnScreenOnly]
+        guard let infoList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+            print("FAIL: CGWindowListCopyWindowInfo returned nil")
+            return false
+        }
+
+        // 查找属于 snap.pid 且层在菜单栏之上的灵动岛面板（排除 22pt 状态栏图标）
+        var matchedBounds: CGRect?
+        for info in infoList {
+            guard let ownerPid = info[kCGWindowOwnerPID as String] as? Int32, ownerPid == snap.pid else { continue }
+            guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary else { continue }
+            var rect = CGRect.zero
+            guard CGRectMakeWithDictionaryRepresentation(boundsDict, &rect) else { continue }
+            // 状态栏图标宽度较小且高度一般 <= 25；灵动岛胶囊宽 >= 140、高 >= 28
+            if rect.width >= 100 && rect.height >= 26 {
+                matchedBounds = rect
+                break
+            }
+        }
+
+        guard let bounds = matchedBounds else {
+            print("FAIL: could not find on-screen SessionIsland panel for pid=\(snap.pid)")
+            return false
+        }
+
+        let dw = abs(Double(bounds.width) - snap.stageWidth)
+        let dh = abs(Double(bounds.height) - snap.stageHeight)
+        let pass = (dw == 0.0 && dh == 0.0)
+        print("pid=\(snap.pid) CGWindowBounds=\(bounds.width)x\(bounds.height)@(\(bounds.origin.x),\(bounds.origin.y)) stageSize=\(snap.stageWidth)x\(snap.stageHeight) delta=(\(dw),\(dh)) expanded=\(snap.isExpanded)")
+        print(pass ? "R3 GEOMETRY PASS (0.0px error)" : "R3 GEOMETRY FAIL (non-zero transparent hotzone)")
+        return pass
     }
 }
