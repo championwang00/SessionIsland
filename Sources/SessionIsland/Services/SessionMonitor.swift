@@ -237,36 +237,50 @@ final class SessionMonitor: ObservableObject {
 
     func refreshAXTrustState(forceWriteSnapshot: Bool = false, allowPrewarm: Bool = false) {
         let now = Date()
-        if !forceWriteSnapshot && isAXTrusted && now.timeIntervalSince(lastAXCheckAt) < 12.0 {
+        if !forceWriteSnapshot && isAXTrusted && now.timeIntervalSince(lastAXCheckAt) < 30.0 {
             return
         }
-
-        let diag = SessionNavigator.shared.checkEffectiveAccessibilityAccess(includeLinkCount: forceWriteSnapshot)
         lastAXCheckAt = now
-        let trusted = diag.effectiveAXTrusted
 
-        if isAXTrusted != trusted {
-            isAXTrusted = trusted
+        // B1：主线程绝不做跨进程 AX 探测；先读本地 AXIsProcessTrusted()，跨进程 live probe 移至后台队列并缓存 30s
+        let localTrusted = AXIsProcessTrusted()
+        if localTrusted && !isAXTrusted {
+            isAXTrusted = true
+            axPermissionHintVisible = false
         }
-        if trusted {
-            if axPermissionHintVisible {
-                axPermissionHintVisible = false
-            }
-            if forceWriteSnapshot || allowPrewarm || now.timeIntervalSince(lastPrewarmAt) >= 15.0 {
-                lastPrewarmAt = now
-                workerQueue.async {
-                    SessionNavigator.shared.prewarmElectronAccessibility()
+
+        SessionNavigator.shared.checkEffectiveAccessibilityAccessAsync(
+            includeLinkCount: forceWriteSnapshot,
+            force: forceWriteSnapshot
+        ) { [weak self] diag in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let trusted = diag.effectiveAXTrusted
+                if self.isAXTrusted != trusted {
+                    self.isAXTrusted = trusted
+                }
+                if trusted {
+                    if self.axPermissionHintVisible {
+                        self.axPermissionHintVisible = false
+                    }
+                    let checkNow = Date()
+                    if forceWriteSnapshot || allowPrewarm || checkNow.timeIntervalSince(self.lastPrewarmAt) >= 30.0 {
+                        self.lastPrewarmAt = checkNow
+                        self.workerQueue.async {
+                            SessionNavigator.shared.prewarmElectronAccessibility()
+                        }
+                    }
+                }
+
+                let shouldWrite = forceWriteSnapshot
+                    || self.lastWrittenAXDiag?.effectiveAXTrusted != diag.effectiveAXTrusted
+                    || self.lastWrittenAXDiag?.liveProbeErrorCode != diag.liveProbeErrorCode
+
+                if shouldWrite {
+                    self.lastWrittenAXDiag = diag
+                    self.writeRuntimeStatusSnapshot(diag)
                 }
             }
-        }
-
-        let shouldWrite = forceWriteSnapshot
-            || lastWrittenAXDiag?.effectiveAXTrusted != diag.effectiveAXTrusted
-            || lastWrittenAXDiag?.liveProbeErrorCode != diag.liveProbeErrorCode
-
-        if shouldWrite {
-            lastWrittenAXDiag = diag
-            writeRuntimeStatusSnapshot(diag)
         }
     }
 

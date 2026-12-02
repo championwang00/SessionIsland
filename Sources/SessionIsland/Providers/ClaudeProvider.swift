@@ -614,6 +614,7 @@ struct ClaudeProvider {
         }
 
         let appElem = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(appElem, 0.35)
         AXUIElementSetAttributeValue(appElem, "AXManualAccessibility" as CFString, kCFBooleanTrue)
 
         var windowsRef: CFTypeRef?
@@ -639,9 +640,11 @@ struct ClaudeProvider {
             var sidebarRoot: AXUIElement?
             var mainRoot: AXUIElement?
             var initQueue: [AXUIElement] = [win]
+            var initHead = 0
             var initBudget = min(80, remainingBudget)
-            while !initQueue.isEmpty && initBudget > 0 {
-                let node = initQueue.removeFirst()
+            while initHead < initQueue.count && initBudget > 0 {
+                let node = initQueue[initHead]
+                initHead += 1
                 initBudget -= 1
                 remainingBudget -= 1
 
@@ -672,9 +675,11 @@ struct ClaudeProvider {
             // 1. 扫描侧边栏 AXLink（不展开 AXLink/AXButton 内部文字节点以节省预算，覆盖全量侧边栏）
             let sidebarStart = sidebarRoot ?? win
             var sbQueue: [AXUIElement] = [sidebarStart]
+            var sbHead = 0
             var sbBudget = min(mainRoot != nil ? 300 : remainingBudget, remainingBudget)
-            while !sbQueue.isEmpty && sbBudget > 0 {
-                let node = sbQueue.removeFirst()
+            while sbHead < sbQueue.count && sbBudget > 0 {
+                let node = sbQueue[sbHead]
+                sbHead += 1
                 sbBudget -= 1
                 remainingBudget -= 1
 
@@ -716,11 +721,13 @@ struct ClaudeProvider {
             // 2. 扫描主窗格授权弹窗按钮与标题
             if let mainStart = mainRoot, remainingBudget > 0 {
                 var mainQueue: [AXUIElement] = [mainStart]
+                var mainHead = 0
                 var hasAllowBtn = false
                 var hasDenyBtn = false
 
-                while !mainQueue.isEmpty && remainingBudget > 0 {
-                    let node = mainQueue.removeFirst()
+                while mainHead < mainQueue.count && remainingBudget > 0 {
+                    let node = mainQueue[mainHead]
+                    mainHead += 1
                     remainingBudget -= 1
 
                     let role = axString(node, kAXRoleAttribute as CFString) ?? ""

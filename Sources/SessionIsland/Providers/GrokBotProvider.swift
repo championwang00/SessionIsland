@@ -349,6 +349,7 @@ struct GrokBotProvider {
         }
 
         let appElem = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(appElem, 0.35)
         AXUIElementSetAttributeValue(appElem, "AXManualAccessibility" as CFString, kCFBooleanTrue)
 
         var windowsRef: CFTypeRef?
@@ -360,9 +361,11 @@ struct GrokBotProvider {
         var sidebarRoots: [AXUIElement] = []
         for win in windows {
             var q: [AXUIElement] = [win]
+            var qHead = 0
             var visited = 0
-            while !q.isEmpty && visited < 400 {
-                let node = q.removeFirst()
+            while qHead < q.count && visited < 400 {
+                let node = q[qHead]
+                qHead += 1
                 visited += 1
                 let desc = axStringAttr(node, kAXDescriptionAttribute as CFString) ?? ""
                 let subrole = axStringAttr(node, kAXSubroleAttribute as CFString) ?? ""
@@ -393,9 +396,11 @@ struct GrokBotProvider {
 
         for root in searchRoots {
             var queue: [AXUIElement] = [root]
+            var head = 0
             var visited = 0
-            while !queue.isEmpty && visited < maxNodesPerRoot {
-                let node = queue.removeFirst()
+            while head < queue.count && visited < maxNodesPerRoot {
+                let node = queue[head]
+                head += 1
                 visited += 1
 
                 let role = axStringAttr(node, kAXRoleAttribute as CFString) ?? ""

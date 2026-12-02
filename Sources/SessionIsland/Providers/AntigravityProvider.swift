@@ -242,6 +242,7 @@ struct AntigravityProvider {
         }
 
         let appElem = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(appElem, 0.35)
         AXUIElementSetAttributeValue(appElem, "AXManualAccessibility" as CFString, kCFBooleanTrue)
 
         var windowsRef: CFTypeRef?
@@ -254,6 +255,7 @@ struct AntigravityProvider {
 
         for win in windows {
             var queue: [AXUIElement] = [win]
+            var head = 0
             var visited = 0
             var activeCid: String?
 
@@ -262,8 +264,9 @@ struct AntigravityProvider {
             var hasRejectOrDenyBtn = false
             var hasCancelBtn = false
 
-            while !queue.isEmpty && visited < 500 {
-                let node = queue.removeFirst()
+            while head < queue.count && visited < 500 {
+                let node = queue[head]
+                head += 1
                 visited += 1
 
                 let desc = axString(node, kAXDescriptionAttribute as CFString) ?? ""
