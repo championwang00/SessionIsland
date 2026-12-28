@@ -356,24 +356,29 @@ final class DispatchLinkResolver: @unchecked Sendable {
         let anchor: String
         let targetProvider: SessionProviderKind
         let useClaudeIdRegex: Bool
+        let lookBehind: Int
+        let lookAhead: Int
     }
 
-    /// 跨端高置信度派发锚点（命中后仅在锚点后 180 字符窗口内提取目标会话 ID，避免大日志全文回溯）
+    /// 跨端高置信度派发锚点（命中后在受限局部窗口内提取目标会话 ID，避免大日志全文回溯）
+    /// 对 shell 脚本类锚点允许同行向前最多 160 字符（兼容 `C=<uuid>; ... anti-watch.sh watch $C` 变量写法）
     private static let dispatchRules: [DispatchAnchorRule] = [
         // 派发给 Antigravity
-        .init(anchor: "anti-watch.sh watch", targetProvider: .antigravity, useClaudeIdRegex: false),
-        .init(anchor: "anti-mark-read.sh", targetProvider: .antigravity, useClaudeIdRegex: false),
-        .init(anchor: "anti-dispatch.sh send", targetProvider: .antigravity, useClaudeIdRegex: false),
-        .init(anchor: "Created conversation", targetProvider: .antigravity, useClaudeIdRegex: false),
-        .init(anchor: "send-message ", targetProvider: .antigravity, useClaudeIdRegex: false),
-        .init(anchor: "get-conversation ", targetProvider: .antigravity, useClaudeIdRegex: false),
+        .init(anchor: "anti-watch.sh watch", targetProvider: .antigravity, useClaudeIdRegex: false, lookBehind: 160, lookAhead: 180),
+        .init(anchor: "anti-mark-read.sh", targetProvider: .antigravity, useClaudeIdRegex: false, lookBehind: 160, lookAhead: 180),
+        .init(anchor: "anti-dispatch.sh send", targetProvider: .antigravity, useClaudeIdRegex: false, lookBehind: 160, lookAhead: 180),
+        .init(anchor: "Created conversation", targetProvider: .antigravity, useClaudeIdRegex: false, lookBehind: 0, lookAhead: 180),
+        .init(anchor: "\"conversationId\"", targetProvider: .antigravity, useClaudeIdRegex: false, lookBehind: 0, lookAhead: 80),
+        .init(anchor: "\\\"conversationId\\\"", targetProvider: .antigravity, useClaudeIdRegex: false, lookBehind: 0, lookAhead: 80),
+        .init(anchor: "send-message ", targetProvider: .antigravity, useClaudeIdRegex: false, lookBehind: 120, lookAhead: 180),
+        .init(anchor: "get-conversation ", targetProvider: .antigravity, useClaudeIdRegex: false, lookBehind: 120, lookAhead: 180),
         // 派发给 Codex / GPT
-        .init(anchor: "codex exec resume ", targetProvider: .gpt, useClaudeIdRegex: false),
-        .init(anchor: "codex://threads/", targetProvider: .gpt, useClaudeIdRegex: false),
+        .init(anchor: "codex exec resume ", targetProvider: .gpt, useClaudeIdRegex: false, lookBehind: 120, lookAhead: 180),
+        .init(anchor: "codex://threads/", targetProvider: .gpt, useClaudeIdRegex: false, lookBehind: 0, lookAhead: 80),
         // 派发给 Claude
-        .init(anchor: "claude --resume ", targetProvider: .claude, useClaudeIdRegex: true),
-        .init(anchor: "claude -r ", targetProvider: .claude, useClaudeIdRegex: true),
-        .init(anchor: "claude://code/continue?session=", targetProvider: .claude, useClaudeIdRegex: true)
+        .init(anchor: "claude --resume ", targetProvider: .claude, useClaudeIdRegex: true, lookBehind: 120, lookAhead: 180),
+        .init(anchor: "claude -r ", targetProvider: .claude, useClaudeIdRegex: true, lookBehind: 120, lookAhead: 180),
+        .init(anchor: "claude://code/continue?session=", targetProvider: .claude, useClaudeIdRegex: true, lookBehind: 0, lookAhead: 96)
     ]
 
     /// 单文件最多读取末尾 1.5 MB（兼顾 200MB+ 大日志的毫秒级性能与近期派发覆盖）
@@ -391,6 +396,7 @@ final class DispatchLinkResolver: @unchecked Sendable {
                 || text.contains("anti-mark-read")
                 || text.contains("agentapi")
                 || text.contains("Created conversation")
+                || text.contains("conversationId")
                 || text.contains("send-message ")
                 || text.contains("get-conversation ")
                 || text.contains("codex exec resume ")
@@ -413,8 +419,21 @@ final class DispatchLinkResolver: @unchecked Sendable {
                         range: NSRange(location: searchLoc, length: totalLen - searchLoc)
                     )
                     if found.location == NSNotFound { break }
-                    let winStart = found.location + found.length
-                    let winLen = min(180, totalLen - winStart)
+                    let anchorEnd = found.location + found.length
+                    var winStart = max(0, found.location - rule.lookBehind)
+                    if rule.lookBehind > 0 && winStart < found.location {
+                        // 向前窗口限制在同一行内，避免误跨到上一条无关日志
+                        let nlRange = nsText.range(
+                            of: "\n",
+                            options: .backwards,
+                            range: NSRange(location: winStart, length: found.location - winStart)
+                        )
+                        if nlRange.location != NSNotFound {
+                            winStart = nlRange.location + 1
+                        }
+                    }
+                    let winEnd = min(totalLen, anchorEnd + rule.lookAhead)
+                    let winLen = winEnd - winStart
                     if winLen >= 36 {
                         let snippet = nsText.substring(with: NSRange(location: winStart, length: winLen))
                         let snippetLen = (snippet as NSString).length
@@ -428,7 +447,7 @@ final class DispatchLinkResolver: @unchecked Sendable {
                             matched.insert(DispatchedChild(provider: rule.targetProvider, childId: cid))
                         }
                     }
-                    searchLoc = found.location + found.length
+                    searchLoc = anchorEnd
                 }
             }
             return Array(matched)

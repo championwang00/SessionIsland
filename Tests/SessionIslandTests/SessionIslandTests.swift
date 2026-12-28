@@ -1602,9 +1602,13 @@ final class SessionIslandTests: XCTestCase {
         let agyParentId = "44444444-4444-4444-8444-444444444444"
         let gptChildId = "55555555-5555-4555-8555-555555555555"
 
-        // 1. Claude -> GPT (codex exec resume)
+        // 1. Claude -> GPT (codex exec resume) + shell 变量前置写法（C=<uuid>; ... anti-watch.sh watch $C）+ JSON conversationId
+        let agyVarId = "66666666-6666-4666-8666-666666666666"
+        let agyJsonId = "77777777-7777-4777-8777-777777777777"
         _ = try writeText(".claude/projects/-tmp-demo/\(claudeCliId).jsonl", """
         {"type":"assistant","content":"codex exec resume \(gptParentId) -m gpt-6.3"}
+        {"type":"assistant","content":"D=~/Desktop/iris; C=\(agyVarId); for i in 1 2; do ~/.claude/scripts/anti-watch.sh watch $C; done"}
+        {"type":"user","content":"\\"conversationId\\": \\"\(agyJsonId)\\""}
         """)
         // 2. GPT -> Antigravity (Codex rollout 日志里调用 anti-dispatch.sh / Created conversation)
         _ = try writeText(".codex/sessions/2026/12/28/rollout-2026-12-28T23-00-00-\(gptParentId).jsonl", """
@@ -1633,6 +1637,10 @@ final class SessionIslandTests: XCTestCase {
         let links = resolver.resolveAllLinks(forceRefresh: true)
         XCTAssertEqual(links["gpt:\(gptParentId)"]?.provider, .claude)
         XCTAssertEqual(links["gpt:\(gptParentId)"]?.parentId, claudeCliId)
+        XCTAssertEqual(links["antigravity:\(agyVarId)"]?.provider, .claude)
+        XCTAssertEqual(links["antigravity:\(agyVarId)"]?.parentId, claudeCliId)
+        XCTAssertEqual(links["antigravity:\(agyJsonId)"]?.provider, .claude)
+        XCTAssertEqual(links["antigravity:\(agyJsonId)"]?.parentId, claudeCliId)
         XCTAssertEqual(links["antigravity:\(agyChildId)"]?.provider, .gpt)
         XCTAssertEqual(links["antigravity:\(agyChildId)"]?.parentId, gptParentId)
         XCTAssertEqual(links["gpt:\(gptChildId)"]?.provider, .antigravity)
