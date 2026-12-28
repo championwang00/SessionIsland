@@ -231,8 +231,8 @@ final class DispatchLinkResolver: @unchecked Sendable {
             let children = extractDispatchedChildren(from: src.path)
             guard !children.isEmpty else { continue }
             for child in children {
-                // 排除自引用
-                if child.provider == src.parentProvider && child.childId.lowercased() == src.parentId.lowercased() {
+                // 日志锚点仅用于跨端派发（同端父子由各端原生元数据维护，同时防止同端调试会话读取日志时误抢父权）
+                if child.provider == src.parentProvider {
                     continue
                 }
                 let childKey = "\(child.provider.rawValue):\(child.childId)"

@@ -1615,8 +1615,10 @@ final class SessionIslandTests: XCTestCase {
         {"type":"event_msg","payload":{"text":"anti-dispatch.sh send \(agyChildId) 请修复 UI"}}
         """)
         // 3. Antigravity -> GPT (Antigravity transcript 日志里调用 codex exec resume)
+        //    同时包含同端调试日志中顺带打印的 anti-watch.sh，绝不能误抢 Claude/GPT 对 Antigravity 子任务的父权
         _ = try writeText(".gemini/antigravity/brain/\(agyParentId)/.system_generated/logs/transcript.jsonl", """
         {"type":"assistant","text":"codex exec resume \(gptChildId) --skip-git-repo-check"}
+        {"type":"tool_result","text":"C=\(agyVarId); ~/.claude/scripts/anti-watch.sh watch $C"}
         """)
 
         // 4. 准备 SQLite 供 CodexGPTProvider / AntigravityProvider 的 loadContextParentItems 补齐空闲父节点
