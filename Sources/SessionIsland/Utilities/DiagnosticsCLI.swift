@@ -138,7 +138,7 @@ enum DiagnosticsCLI {
                 mismatches.append("claude \(k): registry=busy but island=\(got?.rawValue ?? "none")")
             } else if entry.status == "waiting" && got != .waitingInput {
                 mismatches.append("claude \(k): registry=waiting but island=\(got?.rawValue ?? "none")")
-            } else if entry.status == "idle" && got == .running {
+            } else if entry.status == "idle" && got == .running && claudeIsland[k]?.statusLabelOverride != "后台进行中" {
                 mismatches.append("claude \(k): registry=idle but island=running")
             }
         }

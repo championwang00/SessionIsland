@@ -120,7 +120,31 @@ struct SessionCollector: Sendable {
         for p in providers {
             all.append(contentsOf: resultsByKind[p.kind] ?? [])
         }
-        return (all, diags)
+        return (finalizeCollectedItems(all), diags)
+    }
+
+    /// 绑定派发父子关系，并补齐因 `includeIdleHistory == false` 未返回但被子任务引用的 Claude 主会话上下文节点
+    func finalizeCollectedItems(_ rawItems: [SessionItem]) -> [SessionItem] {
+        let linked = DispatchLinkResolver.shared.applyParentLinks(to: rawItems)
+        let presentKeys = Set(linked.map(\.key))
+        var missingClaudeIds = Set<String>()
+        for item in linked {
+            guard let pKey = item.parentKey, pKey.hasPrefix("claude:"), !presentKeys.contains(pKey) else {
+                continue
+            }
+            let id = String(pKey.dropFirst("claude:".count))
+            if !id.isEmpty && !id.hasPrefix("cowork:") {
+                missingClaudeIds.insert(id)
+            }
+        }
+        guard !missingClaudeIds.isEmpty else { return linked }
+        let extraParents = claudeProvider.loadContextParentItems(forIds: missingClaudeIds)
+        guard !extraParents.isEmpty else { return linked }
+        var result = linked
+        for parent in extraParents where !presentKeys.contains(parent.key) {
+            result.append(parent)
+        }
+        return result
     }
 
     /// 单 Provider 超时保护（非阻塞竞速：超时即返回 items=nil + degradedReason，外层复用上一帧）
@@ -215,7 +239,7 @@ struct SessionCollector: Sendable {
             all.append(contentsOf: cache?.cached(provider: .claude) ?? [])
         }
 
-        return all
+        return finalizeCollectedItems(all)
     }
 }
 
@@ -227,6 +251,8 @@ final class SessionMonitor: ObservableObject {
 
     @Published private(set) var items: [SessionItem] = []
     @Published private(set) var allRecentItems: [SessionItem] = []
+    @Published private(set) var allContextItems: [SessionItem] = []
+    @Published var expandedParentKeys: Set<String> = []
     @Published private(set) var lastUpdated: Date = Date()
     @Published var presentationMode: IslandPresentationMode = .compact
     @Published var activeUpdateBanner: PillUpdateBanner? = nil {
@@ -240,12 +266,22 @@ final class SessionMonitor: ObservableObject {
     @Published var showSettings: Bool = false
     @Published var statusFilter: StatusFilter = .allAttention {
         didSet {
+            if statusFilter != oldValue {
+                scrollToTopToken &+= 1
+            }
             if statusFilter == .recent && oldValue != .recent {
                 refreshNow(includeHistoryOverride: true)
             }
         }
     }
-    @Published var providerFilter: SessionProviderKind? = nil
+    @Published var providerFilter: SessionProviderKind? = nil {
+        didSet {
+            if providerFilter != oldValue {
+                scrollToTopToken &+= 1
+            }
+        }
+    }
+    @Published private(set) var scrollToTopToken: Int = 0
     @Published private(set) var axPermissionHintVisible: Bool = false
     @Published private(set) var isAXTrusted: Bool = true
 
@@ -310,6 +346,33 @@ final class SessionMonitor: ObservableObject {
         }
     }
 
+    /// 树状展示节点：全平台视图同时展示跨端与同端父子层级；单平台筛选时保留同端父子层级、不混入其他平台父节点
+    var filteredTreeNodes: [SessionTreeNode] {
+        let display = filteredDisplayItems
+        let rawPool = statusFilter == .recent ? allRecentItems : allContextItems
+        let pool: [SessionItem]
+        if let providerFilter {
+            pool = rawPool.filter { $0.provider == providerFilter }
+        } else {
+            pool = rawPool
+        }
+        return SessionTreeBuilder.build(
+            displayItems: display,
+            contextPool: pool,
+            enableHierarchy: true,
+            sortByLastUsed: statusFilter == .recent,
+            expandedParentKeys: expandedParentKeys
+        )
+    }
+
+    func toggleParentExpanded(_ key: String) {
+        if expandedParentKeys.contains(key) {
+            expandedParentKeys.remove(key)
+        } else {
+            expandedParentKeys.insert(key)
+        }
+    }
+
     var availableProviders: [SessionProviderKind] {
         let present = Set((statusFilter == .recent ? allRecentItems : items).map { $0.provider })
         var base: [SessionProviderKind] = [.antigravity, .gpt, .grokBot, .deepseek]
@@ -345,6 +408,9 @@ final class SessionMonitor: ObservableObject {
         GrokAXObserver.shared.start { [weak self] in
             self?.refreshNow(dirtyProviders: [.grokBot])
         }
+        ChatGPTAXObserver.shared.start { [weak self] in
+            self?.refreshNow(dirtyProviders: [.gpt])
+        }
 
         // P2-1：事件驱动为主，兜底轮询降至 15s
         pollTimer?.invalidate()
@@ -368,6 +434,7 @@ final class SessionMonitor: ObservableObject {
         fileEventHub?.stop()
         fileEventHub = nil
         GrokAXObserver.shared.stop()
+        ChatGPTAXObserver.shared.stop()
         for obs in workspaceObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
@@ -408,6 +475,9 @@ final class SessionMonitor: ObservableObject {
                     }
                     if !GrokAXObserver.shared.isObserving {
                         GrokAXObserver.shared.attachIfRunning()
+                    }
+                    if !ChatGPTAXObserver.shared.isObserving {
+                        ChatGPTAXObserver.shared.attachIfRunning()
                     }
                     let checkNow = Date()
                     if forceWriteSnapshot || allowPrewarm || checkNow.timeIntervalSince(self.lastPrewarmAt) >= 30.0 {
@@ -478,7 +548,12 @@ final class SessionMonitor: ObservableObject {
             for d in diags where d.degradedReason != nil {
                 Obs.collectLog.warning("provider=\(d.kind.rawValue, privacy: .public) degraded=\(d.degradedReason ?? "", privacy: .public) ms=\(d.durationMs)")
             }
-            let attentionOnly = collected
+            let refreshedProviders = Set(diags.filter { $0.degradedReason == nil }.map(\.kind))
+            let reconciled = ViewReceiptStore.shared.reconcileAndFilterDismissedUnread(
+                items: collected,
+                refreshedProviders: refreshedProviders
+            )
+            let attentionOnly = reconciled
                 .filter { $0.phase.isActionable }
                 .sorted { lhs, rhs in
                     if lhs.phase.sortPriority != rhs.phase.sortPriority {
@@ -486,13 +561,17 @@ final class SessionMonitor: ObservableObject {
                     }
                     return lhs.updatedAt > rhs.updatedAt
                 }
-            let recentAll: [SessionItem]? = includeIdleHistory ? Self.buildSortedRecentList(from: collected) : nil
+            let recentAll: [SessionItem]? = includeIdleHistory ? Self.buildSortedRecentList(from: reconciled) : nil
 
             let newlyCompleted = ViewReceiptStore.shared.consumeNewlyCompletedItems(from: attentionOnly)
 
             await MainActor.run {
                 let itemsChanged = (self.items != attentionOnly)
+                let contextChanged = (self.allContextItems != reconciled)
                 let recentChanged = (recentAll != nil && self.allRecentItems != recentAll!)
+                if contextChanged {
+                    self.allContextItems = reconciled
+                }
                 if itemsChanged {
                     self.items = attentionOnly
                     self.summaryState.update(
@@ -616,19 +695,23 @@ final class SessionMonitor: ObservableObject {
 
     private func triggerPillBanner(for item: SessionItem, duration: TimeInterval) {
         let summary: String
-        switch item.phase {
-        case .running:
-            if let steps = item.stepCount, steps > 0 {
-                summary = "\(steps)步 进行中"
-            } else {
-                summary = "进行中"
+        if let custom = item.statusLabelOverride, !custom.isEmpty {
+            summary = custom
+        } else {
+            switch item.phase {
+            case .running:
+                if let steps = item.stepCount, steps > 0 {
+                    summary = "\(steps)步 进行中"
+                } else {
+                    summary = "进行中"
+                }
+            case .waitingInput:
+                summary = "待处理"
+            case .completedUnread:
+                summary = "未读"
+            case .idleRead:
+                summary = "已读"
             }
-        case .waitingInput:
-            summary = "待处理"
-        case .completedUnread:
-            summary = "未读"
-        case .idleRead:
-            summary = "已读"
         }
 
         activeUpdateBanner = PillUpdateBanner(id: UUID(), item: item, statusSummary: summary)
@@ -670,24 +753,35 @@ final class SessionMonitor: ObservableObject {
         presentationMode = .compact
     }
 
+    func sessionItem(forKey key: String) -> SessionItem? {
+        allContextItems.first { $0.key == key }
+            ?? items.first { $0.key == key }
+            ?? allRecentItems.first { $0.key == key }
+    }
+
     func openSession(_ item: SessionItem) {
         if activeUpdateBanner?.item.key == item.key {
             activeUpdateBanner = nil
         }
+        let parentItem = item.parentKey.flatMap { sessionItem(forKey: $0) }
         let needsAX = (item.provider == .antigravity || item.provider == .deepseek)
         if needsAX && !SessionNavigator.shared.isAccessibilityTrusted() {
             refreshAXTrustState(forceWriteSnapshot: true)
             setAXPermissionHint(true)
-            SessionNavigator.shared.openSession(item)
+            SessionNavigator.shared.openSession(item, parentItem: parentItem)
             // 保持面板展开（若原为紧凑播报点击则展开面板），方便用户直接看到「加入辅助功能」指引，绝不弹系统框
             expand()
             return
         }
         // 仅无原生已读回执的客户端在 .completedUnread 时写入本地已读，绝不压制原生客户端或 waitingInput
         if Self.supportsLocalAcknowledge(item) {
-            ViewReceiptStore.shared.markCardClicked(for: item)
+            if item.provider == .gpt {
+                CodexGPTProvider.markSessionViewed(title: item.title, rawId: item.rawId)
+            } else {
+                ViewReceiptStore.shared.markCardClicked(for: item)
+            }
         }
-        SessionNavigator.shared.openSession(item)
+        SessionNavigator.shared.openSession(item, parentItem: parentItem)
         if !isPinned {
             collapse()
         }
@@ -719,32 +813,102 @@ final class SessionMonitor: ObservableObject {
         openSession(target)
     }
 
-    /// A7：本地回执只对「无原生已读状态」的端生效（DeepSeek；Claude 纯 CLI 不造未读故不涉及）
+    /// A7：本地回执只对「无原生已读状态」的端生效（DeepSeek 与后台完成的云端 ChatGPT 对话）
     nonisolated static func supportsLocalAcknowledge(_ item: SessionItem) -> Bool {
-        item.provider == .deepseek && item.phase == .completedUnread
+        if item.provider == .deepseek && item.phase == .completedUnread {
+            return true
+        }
+        if item.provider == .gpt && item.phase == .completedUnread {
+            return item.explain?.contains("unseen completion") == true
+        }
+        return false
     }
 
-    /// 「全部标为已看」可作用的条目数；为 0 时隐藏按钮
+    /// 当前筛选条件下的未读条目（用于「一键已读」；不含进行中/待处理及运行防抖期会话，「最近」页不触发）
+    var filteredUnreadItems: [SessionItem] {
+        guard statusFilter != .recent else { return [] }
+        let store = ViewReceiptStore.shared
+        return filteredDisplayItems.filter { item in
+            item.phase == .completedUnread && !store.isWithinRunningGracePeriod(key: item.key)
+        }
+    }
+
+    var filteredUnreadCount: Int {
+        filteredUnreadItems.count
+    }
+
+    /// 「全部标为已看」可作用的条目数（保留兼容）
     var locallyAcknowledgeableCount: Int {
-        items.filter { Self.supportsLocalAcknowledge($0) }.count
+        filteredUnreadCount
     }
 
     func acknowledge(_ item: SessionItem) {
         if activeUpdateBanner?.item.key == item.key {
             activeUpdateBanner = nil
         }
-        guard Self.supportsLocalAcknowledge(item) else { return }
-        let ts = max(Date().timeIntervalSince1970, item.updatedAt.timeIntervalSince1970)
-        ViewReceiptStore.shared.markAcknowledged(key: item.key, at: ts)
+        guard item.phase == .completedUnread else { return }
+        if item.provider == .gpt {
+            CodexGPTProvider.markSessionViewed(title: item.title, rawId: item.rawId)
+        }
+        ViewReceiptStore.shared.markUnreadItemsDismissed([item])
+        items.removeAll { $0.key == item.key && $0.phase == .completedUnread }
+        summaryState.update(
+            running: items.filter { $0.phase == .running }.count,
+            waiting: items.filter { $0.phase == .waitingInput }.count,
+            unread: items.filter { $0.phase == .completedUnread }.count
+        )
+        previousSignatures.removeValue(forKey: item.key)
+        refreshNow()
+    }
+
+    /// 一键已读：仅将当前筛选出的未读内容标记为已读，进行中与待处理会话始终保留并直接展示；后续有新进度变化时自动再次出现
+    func markFilteredUnreadAsRead() {
+        let targets = filteredUnreadItems
+        guard !targets.isEmpty else { return }
+
+        for item in targets where item.provider == .gpt {
+            CodexGPTProvider.markSessionViewed(title: item.title, rawId: item.rawId)
+        }
+        ViewReceiptStore.shared.markUnreadItemsDismissed(targets)
+
+        let targetKeys = Set(targets.map(\.key))
+        // 严格仅移除处于 completedUnread 的目标，绝不误删任何进行中 / 待输入会话
+        items.removeAll { $0.phase == .completedUnread && targetKeys.contains($0.key) }
+        summaryState.update(
+            running: items.filter { $0.phase == .running }.count,
+            waiting: items.filter { $0.phase == .waitingInput }.count,
+            unread: items.filter { $0.phase == .completedUnread }.count
+        )
+        if !allRecentItems.isEmpty {
+            allRecentItems = allRecentItems.map { item in
+                (targetKeys.contains(item.key) && item.phase == .completedUnread)
+                    ? item.markedLocallyRead()
+                    : item
+            }
+        }
+        for key in targetKeys {
+            previousSignatures.removeValue(forKey: key)
+        }
+        if let banner = activeUpdateBanner, targetKeys.contains(banner.item.key) {
+            activeUpdateBanner = nil
+        }
+
+        // 若用户在「待处理」标签或单平台筛选下点击一键已读，清完未读后绝不能停留在空视图把进行中的会话隐藏起来
+        if filteredDisplayItems.isEmpty && !items.isEmpty {
+            if statusFilter == .waitingInput {
+                statusFilter = .allAttention
+            }
+            if filteredDisplayItems.isEmpty && providerFilter != nil {
+                providerFilter = nil
+            }
+        }
+        scrollToTopToken &+= 1
+        lastUpdated = Date()
         refreshNow()
     }
 
     func acknowledgeAllUnread() {
-        let targets = items.filter { Self.supportsLocalAcknowledge($0) }
-        guard !targets.isEmpty else { return }
-        ViewReceiptStore.shared.markAllAcknowledged(items: targets)
-        activeUpdateBanner = nil
-        refreshNow()
+        markFilteredUnreadAsRead()
     }
 
     private func handleNewlyCompletedNotification(_ item: SessionItem) {
@@ -767,6 +931,7 @@ final class SessionMonitor: ObservableObject {
         let nc = NSWorkspace.shared.notificationCenter
         let obs = nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
+                CodexGPTProvider.invalidateLiveSidebarCache()
                 self?.refreshAXTrustState(forceWriteSnapshot: false, allowPrewarm: true)
                 self?.refreshNow()
             }

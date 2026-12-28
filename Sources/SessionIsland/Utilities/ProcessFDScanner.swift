@@ -14,6 +14,7 @@ enum ProcessFDScanner {
     // libproc 常量（Swift 中宏不一定可见，按 <sys/proc_info.h> 定义）
     private static let kPROC_PIDLISTFDS: Int32 = 1
     private static let kPROC_PIDTBSDINFO: Int32 = 3
+    private static let kPROC_PIDTASKINFO: Int32 = 4
     private static let kPROC_PIDFDVNODEPATHINFO: Int32 = 2
     private static let kPROX_FDTYPE_VNODE: UInt32 = 1
     private static let kPATH_MAX = 4 * 1024
@@ -185,5 +186,92 @@ enum ProcessFDScanner {
         guard pid > 0 else { return false }
         if kill(pid, 0) == 0 { return true }
         return errno == EPERM
+    }
+
+    private static let machTimebaseNanosPerTick: Double = {
+        var tb = mach_timebase_info_data_t()
+        mach_timebase_info(&tb)
+        guard tb.denom > 0 else { return 1.0 }
+        return Double(tb.numer) / Double(tb.denom)
+    }()
+
+    /// 读取进程累计 CPU 时间（用户态 + 内核态，单位：秒；Apple Silicon 需按 mach_timebase_info 换算）
+    static func taskCPUSeconds(pid: pid_t) -> Double? {
+        var info = proc_taskinfo()
+        let size = Int32(MemoryLayout<proc_taskinfo>.size)
+        let r = proc_pidinfo(pid, kPROC_PIDTASKINFO, 0, &info, size)
+        guard r == size else { return nil }
+        let ticks = Double(info.pti_total_user + info.pti_total_system)
+        return (ticks * machTimebaseNanosPerTick) / 1_000_000_000.0
+    }
+
+    /// 通过 sysctl(KERN_PROCARGS2) 读取进程完整命令行参数列表（零 fork、零侵入）
+    static func commandArgs(pid: pid_t) -> [String]? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size: Int = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
+            return nil
+        }
+        // 限制最大缓冲区 64KB，避免超长 prompt 参数导致无谓大分配
+        let allocSize = min(size, 65_536)
+        var buf = [UInt8](repeating: 0, count: allocSize)
+        var actualSize = allocSize
+        if sysctl(&mib, 3, &buf, &actualSize, nil, 0) != 0 {
+            // 若截断返回 ENOMEM，按原始 size 重试（上限 256KB）
+            guard errno == ENOMEM, size <= 262_144 else { return nil }
+            buf = [UInt8](repeating: 0, count: size)
+            actualSize = size
+            guard sysctl(&mib, 3, &buf, &actualSize, nil, 0) == 0 else { return nil }
+        }
+        guard actualSize > MemoryLayout<Int32>.size else { return nil }
+
+        let argc: Int32 = buf.withUnsafeBytes { raw in
+            raw.load(as: Int32.self)
+        }
+        guard argc > 0, argc < 4096 else { return nil }
+
+        var idx = MemoryLayout<Int32>.size
+        // 1. 跳过 exec_path（以 NUL 结尾）
+        while idx < actualSize && buf[idx] != 0 { idx += 1 }
+        // 2. 跳过 exec_path 后的对齐 NUL 字节
+        while idx < actualSize && buf[idx] == 0 { idx += 1 }
+
+        var args: [String] = []
+        args.reserveCapacity(Int(min(argc, 64)))
+        for _ in 0..<argc {
+            guard idx < actualSize else { break }
+            let start = idx
+            while idx < actualSize && buf[idx] != 0 { idx += 1 }
+            let slice = buf[start..<idx]
+            args.append(String(decoding: slice, as: UTF8.self))
+            idx += 1
+        }
+        return args
+    }
+
+    /// 沿 ppid 链向上追溯父进程 ID 列表（不含自身，最多 maxDepth 层）
+    static func ancestorPids(of pid: pid_t, maxDepth: Int = 10) -> [pid_t] {
+        var result: [pid_t] = []
+        var cur = pid
+        var seen = Set<pid_t>([pid])
+        for _ in 0..<maxDepth {
+            guard let info = bsdInfo(pid: cur), info.ppid > 1, !seen.contains(info.ppid) else {
+                break
+            }
+            seen.insert(info.ppid)
+            result.append(info.ppid)
+            cur = info.ppid
+        }
+        return result
+    }
+
+    /// 收集当前存活进程的直接子进程映射（parentPid -> [childPid]），单次扫描供批量查询
+    static func childPidMap() -> [pid_t: [pid_t]] {
+        var map: [pid_t: [pid_t]] = [:]
+        for pid in allPids() {
+            guard let info = bsdInfo(pid: pid), info.ppid > 1 else { continue }
+            map[info.ppid, default: []].append(pid)
+        }
+        return map
     }
 }

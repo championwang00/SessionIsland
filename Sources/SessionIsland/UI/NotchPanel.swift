@@ -75,9 +75,7 @@ final class DraggableIslandPanel: NSPanel {
     var onDragMoved: ((NSRect) -> Void)?
     var onDragCompleted: ((NSRect) -> Void)?
     var onCompactPrimaryClick: (() -> Void)?
-    var onCompactLightningClick: (() -> Void)?
     var isCompactModeProvider: (() -> Bool)?
-    var hasRunningItemsProvider: (() -> Bool)?
     var stageSizeProvider: (() -> CGSize)?
 
     private var dragStartMouseLocation: NSPoint = .zero
@@ -192,17 +190,9 @@ final class DraggableIslandPanel: NSPanel {
                     onDragCompleted?(finalStageFrame)
                     return
                 }
-                // 紧凑态下未触发拖拽：直接保底响应单击（右侧 34pt 闪电按钮 vs 主体展开面板）
+                // 紧凑态下未触发拖拽：直接保底响应单击展开面板
                 if isCompactModeProvider?() == true {
-                    let hasRunning = hasRunningItemsProvider?() ?? false
-                    let stageWidth = stageSizeProvider?().width ?? frame.width
-                    let rightPad = max(0, (frame.width - stageWidth) * 0.5)
-                    let compactRightEdge = frame.width - rightPad
-                    if hasRunning && downLocalPoint.x >= compactRightEdge - 34 {
-                        onCompactLightningClick?()
-                    } else {
-                        onCompactPrimaryClick?()
-                    }
+                    onCompactPrimaryClick?()
                     super.sendEvent(event)
                     return
                 }
@@ -219,9 +209,9 @@ final class DraggableIslandPanel: NSPanel {
 final class IslandWindowController: NSObject, NSMenuDelegate {
     static let shared = IslandWindowController()
 
-    private let expandedWidth: CGFloat = 412
-    private let expandedListHeight: CGFloat = 412
-    private let expandedSettingsHeight: CGFloat = 382
+    private let expandedWidth: CGFloat = 424
+    private let expandedListHeight: CGFloat = 424
+    private let expandedSettingsHeight: CGFloat = 404
 
     private let dragCanvasPadX: CGFloat = 18
     private let dragCanvasPadBottom: CGFloat = 16
@@ -344,9 +334,6 @@ final class IslandWindowController: NSObject, NSMenuDelegate {
         panel.isCompactModeProvider = { [weak monitor] in
             monitor?.presentationMode == .compact
         }
-        panel.hasRunningItemsProvider = { [weak monitor] in
-            (monitor?.runningItems.isEmpty == false)
-        }
         panel.stageSizeProvider = { [weak motionState] in
             motionState?.stageSize ?? CGSize(width: 208, height: 30)
         }
@@ -357,9 +344,6 @@ final class IslandWindowController: NSObject, NSMenuDelegate {
             } else {
                 monitor.toggleExpanded()
             }
-        }
-        panel.onCompactLightningClick = { [weak monitor] in
-            monitor?.jumpToNextRunningSession()
         }
         panel.onDragStateChanged = { [weak self] dragging in
             self?.handleDragStateChanged(dragging)
@@ -869,14 +853,17 @@ final class IslandWindowController: NSObject, NSMenuDelegate {
             motionState.expandedHeight = nextStageSize.height
             motionState.isTransitioning = true
 
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
+            let expandAnim: Animation = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                ? .easeOut(duration: 0.14)
+                : .easeOut(duration: 0.22)
+            withAnimation(expandAnim) {
                 motionState.isContentExpanded = true
                 motionState.stageSize = nextStageSize
             }
 
             expandTightenTask?.cancel()
             expandTightenTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 380_000_000)
+                try? await Task.sleep(nanoseconds: 250_000_000)
                 guard !Task.isCancelled, let self, let monitor = self.monitor, let motionState = self.motionState else { return }
                 guard monitor.presentationMode == .expanded, !self.isDragging else { return }
                 motionState.isTransitioning = false
@@ -894,13 +881,16 @@ final class IslandWindowController: NSObject, NSMenuDelegate {
             panel.ignoresMouseEvents = true
             motionState.isTransitioning = true
 
-            withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
+            let collapseAnim: Animation = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                ? .easeOut(duration: 0.12)
+                : .easeOut(duration: 0.19)
+            withAnimation(collapseAnim) {
                 motionState.isContentExpanded = false
                 motionState.stageSize = nextStageSize
             }
 
             collapseTightenTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 320_000_000)
+                try? await Task.sleep(nanoseconds: 220_000_000)
                 guard !Task.isCancelled, let self, let monitor = self.monitor, let panel = self.panel, let motionState = self.motionState else { return }
                 self.isCollapsingAnimationActive = false
                 guard monitor.presentationMode == .compact, !self.isDragging else { return }
@@ -1183,16 +1173,6 @@ final class IslandWindowController: NSObject, NSMenuDelegate {
         toggleItem.target = self
         menu.addItem(toggleItem)
 
-        let runningCount = monitor.runningItems.count
-        let jumpItem = NSMenuItem(
-            title: runningCount > 0 ? "一键跳进行中 (\(runningCount))" : "暂无进行中 Session",
-            action: #selector(onMenuJumpRunning),
-            keyEquivalent: ""
-        )
-        jumpItem.target = self
-        jumpItem.isEnabled = runningCount > 0
-        menu.addItem(jumpItem)
-
         menu.addItem(NSMenuItem.separator())
 
         let screenSubmenu = NSMenu()
@@ -1229,10 +1209,6 @@ final class IslandWindowController: NSObject, NSMenuDelegate {
             lastExpandedAt = Date()
             monitor?.expand()
         }
-    }
-
-    @objc private func onMenuJumpRunning() {
-        monitor?.jumpToNextRunningSession()
     }
 
     @objc private func onMenuMoveToScreen(_ sender: NSMenuItem) {

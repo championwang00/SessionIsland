@@ -245,7 +245,7 @@ final class SessionNavigator {
         var remainingBudget = 1500
         for root in roots {
             if remainingBudget <= 0 { break }
-            let searchRoots = findSidebarContainers(in: root, maxNodes: 350)
+            let searchRoots = findSidebarContainers(in: root, maxNodes: 350, skipExternalWebAreas: true)
             let targets = searchRoots.isEmpty ? [root] : searchRoots
             for start in targets {
                 var queue: [AXUIElement] = [start]
@@ -255,6 +255,8 @@ final class SessionNavigator {
                     head += 1
                     remainingBudget -= 1
                     let vals = copyMultipleAttributes(node, attrs)
+                    let role = vals[kAXRoleAttribute as CFString] as? String ?? ""
+                    if isExternalEmbeddedWebArea(role: role, urlObj: vals[kAXURLAttribute as CFString]) { continue }
                     let subrole = vals[kAXSubroleAttribute as CFString] as? String ?? ""
                     if subrole == "AXLandmarkMain" { continue }
                     if let urlStr = extractURLString(vals[kAXURLAttribute as CFString])?.lowercased(),
@@ -348,6 +350,7 @@ final class SessionNavigator {
         let currentPid = ProcessInfo.processInfo.processIdentifier
         let targets = [
             SessionProviderKind.antigravity.bundleIdentifier,
+            SessionProviderKind.gpt.bundleIdentifier,
             SessionProviderKind.grokBot.bundleIdentifier,
             SessionProviderKind.deepseek.bundleIdentifier
         ]
@@ -433,12 +436,110 @@ final class SessionNavigator {
 
     // MARK: - 点击具体 Session 跳转入口
 
-    func openSession(_ item: SessionItem) {
+    enum ExecJumpTarget: Equatable {
+        case parentSession(SessionItem)
+        case parentDeepLink(URL, bundleId: String)
+        case hostTerminal(pid: Int32)
+        case workspaceDirectory(URL)
+        case none
+    }
+
+    static func fallbackParentDeepLink(for parentKey: String?) -> (url: URL, bundleId: String)? {
+        guard let parentKey, parentKey.hasPrefix("claude:") else { return nil }
+        let localId = String(parentKey.dropFirst("claude:".count))
+        guard localId.hasPrefix("local_"),
+              !localId.contains(" "),
+              let encoded = localId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "claude://code/continue?session=\(encoded)&source=spotlight") else {
+            return nil
+        }
+        return (url, SessionProviderKind.claude.bundleIdentifier)
+    }
+
+    static func resolveExecJumpTarget(
+        item: SessionItem,
+        parentItem: SessionItem?,
+        hostAppAvailable: Bool,
+        directoryExists: (String) -> Bool = { path in
+            var isDir: ObjCBool = false
+            return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+        }
+    ) -> ExecJumpTarget {
+        if let parentItem, parentItem.key != item.key, parentItem.hostId != "exec" {
+            return .parentSession(parentItem)
+        }
+        if let (url, bid) = fallbackParentDeepLink(for: item.parentKey) {
+            return .parentDeepLink(url, bundleId: bid)
+        }
+        if hostAppAvailable, let hostPid = item.hostPid, hostPid > 0 {
+            return .hostTerminal(pid: hostPid)
+        }
+        if let ws = item.workspacePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !ws.isEmpty,
+           directoryExists(ws) {
+            return .workspaceDirectory(URL(fileURLWithPath: ws, isDirectory: true))
+        }
+        return .none
+    }
+
+    private func openExecSession(
+        _ item: SessionItem,
+        parentItem: SessionItem?,
+        generation: UInt64,
+        startedAt: Date
+    ) {
+        let resolvedParent: SessionItem?
+        if let parentItem {
+            resolvedParent = parentItem
+        } else if let pKey = item.parentKey, Thread.isMainThread {
+            resolvedParent = MainActor.assumeIsolated { SessionMonitor.shared.sessionItem(forKey: pKey) }
+        } else {
+            resolvedParent = nil
+        }
+
+        if let p = resolvedParent, p.key != item.key, p.hostId != "exec" {
+            JumpMetricsLogger.log(provider: .gpt, rawId: item.rawId, stage: "exec_parent_redirect", startedAt: startedAt, verified: true, success: true)
+            openSession(p)
+            return
+        }
+        if let (url, bid) = Self.fallbackParentDeepLink(for: item.parentKey) {
+            openURLReliable(url, targetBundleId: bid) { [weak self] ok in
+                guard let self, self.isCurrentGeneration(generation) else { return }
+                JumpMetricsLogger.log(provider: .gpt, rawId: item.rawId, stage: "exec_parent_deeplink", startedAt: startedAt, verified: ok, success: ok)
+                if ok { self.confirmJumpSucceeded(for: item) }
+            }
+            return
+        }
+        if let hostPid = item.hostPid, hostPid > 0, activateHostApp(forChildPid: hostPid) {
+            JumpMetricsLogger.log(provider: .gpt, rawId: item.rawId, stage: "exec_host_ppid", startedAt: startedAt, verified: true, success: true)
+            confirmJumpSucceeded(for: item)
+            return
+        }
+        if let ws = item.workspacePath?.trimmingCharacters(in: .whitespacesAndNewlines), !ws.isEmpty {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: ws, isDirectory: &isDir), isDir.boolValue {
+                let wsURL = URL(fileURLWithPath: ws, isDirectory: true)
+                openURLReliable(wsURL) { [weak self] ok in
+                    guard let self, self.isCurrentGeneration(generation) else { return }
+                    JumpMetricsLogger.log(provider: .gpt, rawId: item.rawId, stage: "exec_workspace_dir", startedAt: startedAt, verified: ok, success: ok)
+                    if ok { self.confirmJumpSucceeded(for: item) }
+                }
+                return
+            }
+        }
+        JumpMetricsLogger.log(provider: .gpt, rawId: item.rawId, stage: "exec_no_target", startedAt: startedAt, verified: false, success: false)
+    }
+
+    func openSession(_ item: SessionItem, parentItem: SessionItem? = nil) {
         let gen = nextGeneration()
         let startedAt = Date()
 
         switch item.provider {
         case .gpt:
+            if item.hostId == "exec" {
+                openExecSession(item, parentItem: parentItem, generation: gen, startedAt: startedAt)
+                return
+            }
             if let urlStr = item.deepLinkURL, let url = URL(string: urlStr) {
                 let targetBid = (url.scheme == "codex") ? item.provider.bundleIdentifier : nil
                 openURLReliable(url, targetBundleId: targetBid) { [weak self] ok in
@@ -450,8 +551,19 @@ final class SessionNavigator {
                     if ok { self.confirmJumpSucceeded(for: item) }
                 }
             } else {
-                activateApp(bundleId: item.provider.bundleIdentifier, appPath: item.provider.appPath)
-                JumpMetricsLogger.log(provider: .gpt, rawId: item.rawId, stage: "activate_only", startedAt: startedAt, verified: true, success: true)
+                let isChatGPTRunning = NSRunningApplication.runningApplications(withBundleIdentifier: item.provider.bundleIdentifier)
+                    .contains { !$0.isTerminated }
+                if isChatGPTRunning && isAccessibilityTrusted() {
+                    activateApp(bundleId: item.provider.bundleIdentifier, appPath: item.provider.appPath)
+                    runChatGPTCloudAXSelect(
+                        bundleId: item.provider.bundleIdentifier,
+                        item: item,
+                        generation: gen,
+                        startedAt: startedAt
+                    )
+                } else {
+                    openChatGPTCloudFallbackOrActivate(item: item, generation: gen, startedAt: startedAt, missStage: "activate_only")
+                }
             }
 
         case .grokBot:
@@ -537,10 +649,14 @@ final class SessionNavigator {
                             verified: ok && activated,
                             success: ok || activated
                         )
+                        if ok || activated {
+                            self.confirmJumpSucceeded(for: item)
+                        }
                     }
                 }
-            } else if let hostPid = item.hostPid, hostPid > 0, activateHostApp(forChildPid: hostPid) {
+            } else if item.hostId != "cowork", let hostPid = item.hostPid, hostPid > 0, activateHostApp(forChildPid: hostPid) {
                 JumpMetricsLogger.log(provider: .claude, rawId: item.rawId, stage: "cli_host_ppid", startedAt: startedAt, verified: true, success: true)
+                confirmJumpSucceeded(for: item)
             } else {
                 activateApp(bundleId: item.provider.bundleIdentifier, appPath: item.provider.appPath)
                 if isAccessibilityTrusted() {
@@ -609,7 +725,7 @@ final class SessionNavigator {
             activateApp(bundleId: provider.bundleIdentifier, appPath: provider.appPath)
 
         case .claude:
-            if let url = URL(string: "claude://code/needs-input?source=desktop_action") {
+            if let url = URL(string: "claude://code/main-window?source=desktop_action") {
                 openURLReliable(url, targetBundleId: provider.bundleIdentifier)
             }
             activateApp(bundleId: provider.bundleIdentifier, appPath: provider.appPath)
@@ -630,6 +746,196 @@ final class SessionNavigator {
                 SessionMonitor.shared.refreshNow()
             }
         }
+    }
+
+    // MARK: - ChatGPT 云端对话桌面端内精确跳转
+
+    private func openChatGPTCloudFallbackOrActivate(
+        item: SessionItem,
+        generation: UInt64,
+        startedAt: Date,
+        missStage: String
+    ) {
+        if let webStr = item.fallbackWebURL, let webURL = URL(string: webStr) {
+            openURLReliable(webURL) { [weak self] ok in
+                guard let self, self.isCurrentGeneration(generation) else { return }
+                JumpMetricsLogger.log(provider: .gpt, rawId: item.rawId, stage: "chatgpt_fallback_web", startedAt: startedAt, verified: ok, success: ok)
+                if ok { self.confirmJumpSucceeded(for: item) }
+            }
+        } else {
+            activateApp(bundleId: item.provider.bundleIdentifier, appPath: item.provider.appPath)
+            let ok = (missStage == "activate_only")
+            JumpMetricsLogger.log(provider: .gpt, rawId: item.rawId, stage: missStage, startedAt: startedAt, verified: ok, success: ok)
+        }
+    }
+
+    private func runChatGPTCloudAXSelect(
+        bundleId: String,
+        item: SessionItem,
+        generation: UInt64,
+        startedAt: Date
+    ) {
+        let normalizedTitle = normalizeForMatch(item.title)
+        guard !normalizedTitle.isEmpty else {
+            openChatGPTCloudFallbackOrActivate(item: item, generation: generation, startedAt: startedAt, missStage: "chatgpt_sidebar_miss")
+            return
+        }
+
+        axQueue.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self, self.isCurrentGeneration(generation) else { return }
+
+            // Stage 0：目标对话已是当前激活窗口
+            if self.verifyAndRaiseChatGPTActiveWindow(bundleId: bundleId, normalizedTitle: normalizedTitle) {
+                JumpMetricsLogger.log(provider: .gpt, rawId: item.rawId, stage: "chatgpt_already_active", startedAt: startedAt, verified: true, success: true)
+                self.confirmJumpSucceeded(for: item)
+                return
+            }
+
+            // Stage 1：侧栏精确 AXButton 全等匹配
+            if self.performChatGPTSidebarExactClick(bundleId: bundleId, normalizedTitle: normalizedTitle) {
+                JumpMetricsLogger.log(provider: .gpt, rawId: item.rawId, stage: "chatgpt_sidebar_pass1", startedAt: startedAt, verified: true, success: true)
+                self.confirmJumpSucceeded(for: item)
+                return
+            }
+
+            // Stage 2：仅当侧边栏不可见时尝试展开侧边栏并重试；绝不盲点「首页 / Home」以免把用户切到新会话页面
+            self.axQueue.asyncAfter(deadline: .now() + 0.22) { [weak self] in
+                guard let self, self.isCurrentGeneration(generation) else { return }
+                if !self.hasVisibleChatGPTSidebar(bundleId: bundleId) {
+                    _ = self.performButtonClick(bundleId: bundleId, exactCandidates: ["显示侧边栏", "Show sidebar"])
+                    if self.performChatGPTSidebarExactClick(bundleId: bundleId, normalizedTitle: normalizedTitle) {
+                        JumpMetricsLogger.log(provider: .gpt, rawId: item.rawId, stage: "chatgpt_sidebar_pass2", startedAt: startedAt, verified: true, success: true)
+                        self.confirmJumpSucceeded(for: item)
+                        return
+                    }
+                }
+                // 临时 live: 合成条目在侧边栏中已消失（如 ChatGPT 自动重命名），顺手清理避免残留幽灵条目
+                if item.rawId.hasPrefix("live:") {
+                    CodexGPTProvider.markSessionViewed(title: item.title, rawId: item.rawId)
+                    Task { @MainActor in
+                        SessionMonitor.shared.refreshNow(dirtyProviders: [.gpt])
+                    }
+                }
+                // Stage 3：最终兜底网页链接或仅激活客户端
+                self.openChatGPTCloudFallbackOrActivate(item: item, generation: generation, startedAt: startedAt, missStage: "chatgpt_sidebar_miss")
+            }
+        }
+    }
+
+    private func hasVisibleChatGPTSidebar(bundleId: String) -> Bool {
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first(where: { !$0.isTerminated }) else {
+            return false
+        }
+        let appElement = makeAppElement(app.processIdentifier, enableElectron: true)
+        let roots = collectWindowRoots(for: appElement)
+        for root in roots {
+            if !findSidebarContainers(in: root, maxNodes: 350).isEmpty {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func verifyAndRaiseChatGPTActiveWindow(bundleId: String, normalizedTitle: String) -> Bool {
+        guard !normalizedTitle.isEmpty,
+              let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first(where: { !$0.isTerminated }) else {
+            return false
+        }
+        let appElement = makeAppElement(app.processIdentifier, enableElectron: true)
+        let roots = collectWindowRoots(for: appElement)
+        for root in roots {
+            if let winTitle = axStringAttribute(root, kAXTitleAttribute as CFString),
+               normalizeForMatch(winTitle) == normalizedTitle {
+                AXUIElementPerformAction(root, kAXRaiseAction as CFString)
+                return true
+            }
+        }
+        return false
+    }
+
+    private func performChatGPTSidebarExactClick(bundleId: String, normalizedTitle: String) -> Bool {
+        guard !normalizedTitle.isEmpty,
+              let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first(where: { !$0.isTerminated }) else {
+            return false
+        }
+        let appElement = makeAppElement(app.processIdentifier, enableElectron: true)
+        let roots = collectWindowRoots(for: appElement)
+        let buttonRole = kAXButtonRole as String
+        let attrs: [CFString] = [
+            kAXRoleAttribute as CFString,
+            kAXSubroleAttribute as CFString,
+            kAXTitleAttribute as CFString,
+            kAXDescriptionAttribute as CFString,
+            kAXSizeAttribute as CFString,
+            kAXChildrenAttribute as CFString
+        ]
+
+        struct ButtonMatch {
+            let root: AXUIElement
+            let node: AXUIElement
+            let isVisibleHeight: Bool
+        }
+        var candidates: [ButtonMatch] = []
+
+        for root in roots {
+            let sidebars = findSidebarContainers(in: root, maxNodes: 350)
+            let targets = sidebars.isEmpty ? [root] : sidebars
+            for start in targets {
+                var queue: [AXUIElement] = [start]
+                var head = 0
+                var visited = 0
+                while head < queue.count && visited < 2500 {
+                    let node = queue[head]
+                    head += 1
+                    visited += 1
+
+                    let vals = copyMultipleAttributes(node, attrs)
+                    let subrole = vals[kAXSubroleAttribute as CFString] as? String ?? ""
+                    if subrole == "AXLandmarkMain" {
+                        continue
+                    }
+
+                    let role = vals[kAXRoleAttribute as CFString] as? String ?? ""
+                    if role == buttonRole {
+                        let title = normalizeForMatch(vals[kAXTitleAttribute as CFString] as? String ?? "")
+                        let desc = normalizeForMatch(vals[kAXDescriptionAttribute as CFString] as? String ?? "")
+                        if title == normalizedTitle || desc == normalizedTitle {
+                            var height: CGFloat = 0
+                            if let sizeVal = vals[kAXSizeAttribute as CFString],
+                               CFGetTypeID(sizeVal) == AXValueGetTypeID() {
+                                var sz = CGSize.zero
+                                if AXValueGetValue(sizeVal as! AXValue, .cgSize, &sz) {
+                                    height = sz.height
+                                }
+                            }
+                            let match = ButtonMatch(root: root, node: node, isVisibleHeight: height > 0)
+                            if match.isVisibleHeight {
+                                AXUIElementPerformAction(root, kAXRaiseAction as CFString)
+                                _ = AXUIElementPerformAction(node, "AXScrollToVisible" as CFString)
+                                if AXUIElementPerformAction(node, kAXPressAction as CFString) == .success || triggerPress(on: node) {
+                                    return true
+                                }
+                            }
+                            candidates.append(match)
+                        }
+                        continue
+                    }
+
+                    if let children = vals[kAXChildrenAttribute as CFString] as? [AXUIElement], !children.isEmpty {
+                        queue.append(contentsOf: children.prefix(400))
+                    }
+                }
+            }
+        }
+
+        for cand in candidates.sorted(by: { $0.isVisibleHeight && !$1.isVisibleHeight }) {
+            AXUIElementPerformAction(cand.root, kAXRaiseAction as CFString)
+            _ = AXUIElementPerformAction(cand.node, "AXScrollToVisible" as CFString)
+            if AXUIElementPerformAction(cand.node, kAXPressAction as CFString) == .success || triggerPress(on: cand.node) {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - AX 侧栏定位调度（全部受 generation 保护）
@@ -880,12 +1186,13 @@ final class SessionNavigator {
         let attrs: [CFString] = [
             kAXRoleAttribute as CFString,
             kAXSubroleAttribute as CFString,
+            kAXURLAttribute as CFString,
             kAXVerticalScrollBarAttribute as CFString,
             kAXChildrenAttribute as CFString
         ]
 
         for root in roots {
-            let sidebars = findSidebarContainers(in: root, maxNodes: 350)
+            let sidebars = findSidebarContainers(in: root, maxNodes: 350, skipExternalWebAreas: true)
             let searchRoots = sidebars.isEmpty ? [root] : sidebars
             for start in searchRoots {
                 var queue: [AXUIElement] = [start]
@@ -896,9 +1203,10 @@ final class SessionNavigator {
                     head += 1
                     visited += 1
                     let vals = copyMultipleAttributes(node, attrs)
+                    let role = vals[kAXRoleAttribute as CFString] as? String ?? ""
+                    if isExternalEmbeddedWebArea(role: role, urlObj: vals[kAXURLAttribute as CFString]) { continue }
                     let subrole = vals[kAXSubroleAttribute as CFString] as? String ?? ""
                     if subrole == "AXLandmarkMain" { continue }
-                    let role = vals[kAXRoleAttribute as CFString] as? String ?? ""
                     if role == (kAXScrollAreaRole as String) {
                         if let vbar = vals[kAXVerticalScrollBarAttribute as CFString] {
                             let sb = vbar as! AXUIElement
@@ -962,19 +1270,24 @@ final class SessionNavigator {
             var queue: [AXUIElement] = [root]
             var head = 0
             var visited = 0
-            while head < queue.count && visited < 120 {
+            while head < queue.count && visited < 400 {
                 let node = queue[head]
                 head += 1
                 visited += 1
                 let vals = copyMultipleAttributes(node, attrs)
                 let role = vals[kAXRoleAttribute as CFString] as? String ?? ""
-                if role == "AXWebArea",
-                   let urlStr = extractURLString(vals[kAXURLAttribute as CFString])?.lowercased(),
-                   urlStr.contains(needle) {
-                    if raiseIfMatched {
-                        AXUIElementPerformAction(root, kAXRaiseAction as CFString)
+                if role == "AXWebArea" {
+                    let urlStr = extractURLString(vals[kAXURLAttribute as CFString])?.lowercased() ?? ""
+                    if urlStr.contains(needle) {
+                        if raiseIfMatched {
+                            AXUIElementPerformAction(root, kAXRaiseAction as CFString)
+                        }
+                        return true
                     }
-                    return true
+                    // 跳过内嵌外部浏览器网页与 data: 空白页子树，避免耗尽节点预算
+                    if isExternalEmbeddedWebArea(role: role, urlObj: vals[kAXURLAttribute as CFString]) {
+                        continue
+                    }
                 }
                 if let children = vals[kAXChildrenAttribute as CFString] as? [AXUIElement], !children.isEmpty {
                     queue.append(contentsOf: children.prefix(60))
@@ -1041,7 +1354,7 @@ final class SessionNavigator {
             if includeModals {
                 startNodes = [root]
             } else {
-                let sidebars = findSidebarContainers(in: root, maxNodes: 350)
+                let sidebars = findSidebarContainers(in: root, maxNodes: 350, skipExternalWebAreas: true)
                 startNodes = sidebars.isEmpty ? [root] : sidebars
             }
 
@@ -1056,12 +1369,15 @@ final class SessionNavigator {
                     visited += 1
 
                     let vals = copyMultipleAttributes(node, attrs)
+                    let role = vals[kAXRoleAttribute as CFString] as? String ?? ""
+                    if isExternalEmbeddedWebArea(role: role, urlObj: vals[kAXURLAttribute as CFString]) {
+                        continue
+                    }
                     let subrole = vals[kAXSubroleAttribute as CFString] as? String ?? ""
                     if !includeModals && subrole == "AXLandmarkMain" {
                         continue
                     }
 
-                    let role = vals[kAXRoleAttribute as CFString] as? String ?? ""
                     if role == "AXLink",
                        let urlStr = extractURLString(vals[kAXURLAttribute as CFString])?.lowercased(),
                        urlStr.contains(needle) {
@@ -1133,14 +1449,16 @@ final class SessionNavigator {
         let attrs: [CFString] = [
             kAXRoleAttribute as CFString,
             kAXSubroleAttribute as CFString,
+            kAXURLAttribute as CFString,
             kAXDescriptionAttribute as CFString,
             kAXTitleAttribute as CFString,
             kAXExpandedAttribute as CFString,
             kAXChildrenAttribute as CFString
         ]
 
+        let isAntigravity = (bundleId == SessionProviderKind.antigravity.bundleIdentifier)
         for root in roots {
-            let sidebars = findSidebarContainers(in: root, maxNodes: 350)
+            let sidebars = findSidebarContainers(in: root, maxNodes: 350, skipExternalWebAreas: isAntigravity)
             let startNodes = sidebars.isEmpty ? [root] : sidebars
             for start in startNodes {
                 var queue: [AXUIElement] = [start]
@@ -1152,10 +1470,11 @@ final class SessionNavigator {
                     visited += 1
 
                     let vals = copyMultipleAttributes(node, attrs)
+                    let role = vals[kAXRoleAttribute as CFString] as? String ?? ""
+                    if isAntigravity && isExternalEmbeddedWebArea(role: role, urlObj: vals[kAXURLAttribute as CFString]) { continue }
                     let subrole = vals[kAXSubroleAttribute as CFString] as? String ?? ""
                     if subrole == "AXLandmarkMain" { continue }
 
-                    let role = vals[kAXRoleAttribute as CFString] as? String ?? ""
                     if role == buttonRole {
                         let expanded = (vals[kAXExpandedAttribute as CFString] as? NSNumber)?.boolValue
                         if !(onlyIfCollapsed && expanded == true) {
@@ -1186,10 +1505,11 @@ final class SessionNavigator {
         return false
     }
 
-    /// 最后兜底：Search Conversations（B6：优先 kAXValue 直写，走剪贴板则完整无损备份恢复；B5：回车后真实校验 URL，失败记 miss）
+    /// 最后兜底：Search Conversations（优先直接点击弹窗内已展示的匹配项，再安全粘贴过滤，失败必按 ESC 关弹窗绝不卡屏）
     private func tryAntigravityPickerFallback(bundleId: String, item: SessionItem, generation: UInt64, startedAt: Date) {
         guard isCurrentGeneration(generation) else { return }
         let cleanQuery = String(item.title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(36))
+        let normalizedTitle = normalizeForMatch(item.title)
         guard bundleId == SessionProviderKind.antigravity.bundleIdentifier,
               !cleanQuery.isEmpty,
               let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first(where: { !$0.isTerminated }) else {
@@ -1207,71 +1527,373 @@ final class SessionNavigator {
 
         axQueue.asyncAfter(deadline: .now() + 0.22) { [weak self] in
             guard let self, self.isCurrentGeneration(generation) else { return }
-            let appElement = self.makeAppElement(pid, enableElectron: true)
 
-            // B6：优先 kAXValueAttribute 直写搜索框，零剪贴板触碰
-            var setViaAX = false
-            var focusedRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-               let focused = focusedRef {
-                let focusedElem = focused as! AXUIElement
-                if AXUIElementSetAttributeValue(focusedElem, kAXValueAttribute as CFString, cleanQuery as CFTypeRef) == .success {
-                    let readback = self.axStringAttribute(focusedElem, kAXValueAttribute as CFString) ?? ""
-                    if readback == cleanQuery {
-                        setViaAX = true
-                    }
-                }
+            // 阶段 4a：弹窗打开时先仅按真实 /c/<targetId> 的 AXLink 直点（绝不用泛匹配以免误点输入框）
+            if self.performAntigravityExactLinkClick(bundleId: bundleId, targetId: item.rawId, includeModals: true) {
+                self.verifyOrFallbackAfterPickerClick(
+                    bundleId: bundleId,
+                    pid: pid,
+                    item: item,
+                    stage: "picker_direct_link",
+                    canFallbackReturn: false,
+                    generation: generation,
+                    startedAt: startedAt
+                )
+                return
             }
 
-            if !setViaAX {
-                // 必须走剪贴板：完整备份全部类型 + changeCount 校验无损还原
-                var snapshot: PasteboardSnapshot?
-                var writtenChangeCount = -1
-                DispatchQueue.main.sync {
-                    let pb = NSPasteboard.general
-                    snapshot = PasteboardSnapshot.capture(from: pb)
-                    pb.clearContents()
-                    pb.setString(cleanQuery, forType: .string)
-                    writtenChangeCount = pb.changeCount
+            let appElement = self.makeAppElement(pid, enableElectron: true)
+            let searchField = self.findAntigravityPickerSearchField(in: appElement)
+            if let searchField {
+                _ = AXUIElementSetAttributeValue(searchField, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            }
+
+            // 阶段 4b：通过无损备份剪贴板 + Cmd+V 粘贴到搜索框（确保触发 React onChange 过滤），并回读校验是否真正填入
+            var snapshot: PasteboardSnapshot?
+            var writtenChangeCount = -1
+            DispatchQueue.main.sync {
+                let pb = NSPasteboard.general
+                snapshot = PasteboardSnapshot.capture(from: pb)
+                pb.clearContents()
+                pb.setString(cleanQuery, forType: .string)
+                writtenChangeCount = pb.changeCount
+            }
+
+            self.postKeyCombo(pid: pid, keyCode: 9, flags: .maskCommand) // Cmd+V
+
+            self.axQueue.asyncAfter(deadline: .now() + 0.10) { [weak self] in
+                guard let self, self.isCurrentGeneration(generation) else {
+                    DispatchQueue.main.async {
+                        snapshot?.restore(to: NSPasteboard.general, expectedChangeCount: writtenChangeCount)
+                    }
+                    return
                 }
 
-                if !self.performPasteMenuAction(appElement: appElement) {
-                    self.postKeyCombo(pid: pid, keyCode: 9, flags: .maskCommand) // Cmd+V
+                var inputHasQuery = self.isSearchFieldPopulated(searchField: searchField, appElement: appElement)
+                if !inputHasQuery {
+                    _ = self.performPasteMenuAction(appElement: appElement)
                 }
 
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
                     snapshot?.restore(to: NSPasteboard.general, expectedChangeCount: writtenChangeCount)
                 }
-            }
 
-            self.axQueue.asyncAfter(deadline: .now() + 0.28) { [weak self] in
-                guard let self, self.isCurrentGeneration(generation) else { return }
-                if self.performAntigravityExactLinkClick(bundleId: bundleId, targetId: item.rawId, includeModals: true) {
-                    self.axQueue.asyncAfter(deadline: .now() + 0.08) {
-                        self.postKeyCombo(pid: pid, keyCode: 53, flags: []) // ESC
+                self.axQueue.asyncAfter(deadline: .now() + 0.28) { [weak self] in
+                    guard let self, self.isCurrentGeneration(generation) else { return }
+
+                    inputHasQuery = inputHasQuery || self.isSearchFieldPopulated(searchField: searchField, appElement: appElement)
+
+                    // 优先尝试真实 /c/<targetId> 的 AXLink，但必须闭环校验 URL，未切换则自动降级 Return
+                    if self.performAntigravityExactLinkClick(bundleId: bundleId, targetId: item.rawId, includeModals: true) {
+                        self.verifyOrFallbackAfterPickerClick(
+                            bundleId: bundleId,
+                            pid: pid,
+                            item: item,
+                            stage: "picker_exact_link",
+                            canFallbackReturn: inputHasQuery,
+                            generation: generation,
+                            startedAt: startedAt
+                        )
+                        return
                     }
-                    self.finishAntigravityAndVerify(bundleId: bundleId, item: item, stage: "picker_exact_link", generation: generation, startedAt: startedAt)
-                } else {
-                    self.postKeyCombo(pid: pid, keyCode: 36, flags: []) // Return
-                    // B5：回车兜底后必须校验 AXWebArea.AXURL 含 /c/<id>，未命中记 miss，绝不无条件上报成功
-                    self.axQueue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                        guard let self, self.isCurrentGeneration(generation) else { return }
-                        let verified = self.verifyAntigravityActiveURL(bundleId: bundleId, targetId: item.rawId, raiseIfMatched: false)
+
+                    guard inputHasQuery else {
+                        // 搜索框未能填入关键词：尝试按纯列表项标题精确点击（严格排除输入框）；未命中则 ESC 关闭弹窗
+                        if self.performAntigravityModalTitleClick(bundleId: bundleId, normalizedTitle: normalizedTitle) {
+                            self.verifyOrFallbackAfterPickerClick(
+                                bundleId: bundleId,
+                                pid: pid,
+                                item: item,
+                                stage: "picker_modal_title",
+                                canFallbackReturn: false,
+                                generation: generation,
+                                startedAt: startedAt
+                            )
+                            return
+                        }
+                        self.postKeyCombo(pid: pid, keyCode: 53, flags: []) // ESC
                         JumpMetricsLogger.log(
                             provider: .antigravity,
                             rawId: item.rawId,
-                            stage: verified ? "picker_return_verified" : "picker_return_miss",
+                            stage: "picker_input_miss",
                             startedAt: startedAt,
-                            verified: verified,
-                            success: verified
+                            verified: false,
+                            success: false
                         )
-                        if verified {
-                            self.confirmJumpSucceeded(for: item)
+                        return
+                    }
+
+                    // 搜索框已填入关键词：直接按 Return 选中第一条匹配结果，未命中再补一次列表项标题点击
+                    self.executePickerReturnAndVerify(
+                        bundleId: bundleId,
+                        pid: pid,
+                        item: item,
+                        normalizedTitle: normalizedTitle,
+                        allowTitleFallback: true,
+                        generation: generation,
+                        startedAt: startedAt
+                    )
+                }
+            }
+        }
+    }
+
+    /// 点击弹窗内链接/选项后的闭环验证：若未真正切换到目标 /c/<id>，自动降级 Return 或关闭残留弹窗
+    private func verifyOrFallbackAfterPickerClick(
+        bundleId: String,
+        pid: pid_t,
+        item: SessionItem,
+        stage: String,
+        canFallbackReturn: Bool,
+        generation: UInt64,
+        startedAt: Date
+    ) {
+        axQueue.asyncAfter(deadline: .now() + 0.20) { [weak self] in
+            guard let self, self.isCurrentGeneration(generation) else { return }
+            if self.verifyAntigravityActiveURL(bundleId: bundleId, targetId: item.rawId, raiseIfMatched: false) {
+                JumpMetricsLogger.log(provider: .antigravity, rawId: item.rawId, stage: stage, startedAt: startedAt, verified: true, success: true)
+                self.confirmJumpSucceeded(for: item)
+                return
+            }
+            if canFallbackReturn {
+                self.executePickerReturnAndVerify(
+                    bundleId: bundleId,
+                    pid: pid,
+                    item: item,
+                    normalizedTitle: self.normalizeForMatch(item.title),
+                    allowTitleFallback: false,
+                    generation: generation,
+                    startedAt: startedAt
+                )
+            } else {
+                self.postKeyCombo(pid: pid, keyCode: 53, flags: []) // ESC 关闭残留弹窗
+                JumpMetricsLogger.log(provider: .antigravity, rawId: item.rawId, stage: "\(stage)_miss", startedAt: startedAt, verified: false, success: false)
+            }
+        }
+    }
+
+    private func executePickerReturnAndVerify(
+        bundleId: String,
+        pid: pid_t,
+        item: SessionItem,
+        normalizedTitle: String,
+        allowTitleFallback: Bool,
+        generation: UInt64,
+        startedAt: Date
+    ) {
+        postKeyCombo(pid: pid, keyCode: 36, flags: []) // Return
+        axQueue.asyncAfter(deadline: .now() + 0.28) { [weak self] in
+            guard let self, self.isCurrentGeneration(generation) else { return }
+            if self.verifyAntigravityActiveURL(bundleId: bundleId, targetId: item.rawId, raiseIfMatched: false) {
+                JumpMetricsLogger.log(provider: .antigravity, rawId: item.rawId, stage: "picker_return_verified", startedAt: startedAt, verified: true, success: true)
+                self.confirmJumpSucceeded(for: item)
+                return
+            }
+            if allowTitleFallback && self.performAntigravityModalTitleClick(bundleId: bundleId, normalizedTitle: normalizedTitle) {
+                self.verifyOrFallbackAfterPickerClick(
+                    bundleId: bundleId,
+                    pid: pid,
+                    item: item,
+                    stage: "picker_modal_title",
+                    canFallbackReturn: false,
+                    generation: generation,
+                    startedAt: startedAt
+                )
+                return
+            }
+            self.postKeyCombo(pid: pid, keyCode: 53, flags: []) // ESC 关闭残留弹窗
+            JumpMetricsLogger.log(provider: .antigravity, rawId: item.rawId, stage: "picker_return_miss", startedAt: startedAt, verified: false, success: false)
+        }
+    }
+
+    /// 在 Antigravity 的 Search Conversations 弹窗中按精确标题点击目标对话行（严格排除输入框及其父容器，不扫正文/侧栏/外部网页）
+    @discardableResult
+    private func performAntigravityModalTitleClick(bundleId: String, normalizedTitle: String) -> Bool {
+        guard !normalizedTitle.isEmpty,
+              let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first(where: { !$0.isTerminated }) else {
+            return false
+        }
+        let appElement = makeAppElement(app.processIdentifier, enableElectron: true)
+        let roots = collectWindowRoots(for: appElement)
+        let inputRoles: Set<String> = [
+            kAXTextFieldRole as String,
+            "AXSearchField",
+            "AXComboBox",
+            kAXTextAreaRole as String
+        ]
+        // 仅允许真正的交互列表项角色（不含 AXGroup/AXStaticText，防止把搜索框父容器或静态文字当成可点击项）
+        let clickableItemRoles: Set<String> = [
+            kAXButtonRole as String,
+            "AXLink",
+            kAXRowRole as String,
+            kAXCellRole as String,
+            "AXMenuItem",
+            "AXListItem"
+        ]
+        let attrs: [CFString] = [
+            kAXRoleAttribute as CFString,
+            kAXSubroleAttribute as CFString,
+            kAXURLAttribute as CFString,
+            kAXTitleAttribute as CFString,
+            kAXDescriptionAttribute as CFString,
+            kAXChildrenAttribute as CFString
+        ]
+
+        for root in roots {
+            let dialogs = findDialogContainers(in: root, maxNodes: 800)
+            let startNodes = dialogs.isEmpty ? [root] : dialogs
+            for start in startNodes {
+                var queue: [AXUIElement] = [start]
+                var head = 0
+                var visited = 0
+                let limit = dialogs.isEmpty ? 2000 : 1200
+                while head < queue.count && visited < limit {
+                    let node = queue[head]
+                    head += 1
+                    visited += 1
+
+                    let vals = copyMultipleAttributes(node, attrs)
+                    let role = vals[kAXRoleAttribute as CFString] as? String ?? ""
+                    if inputRoles.contains(role) { continue }
+                    if isExternalEmbeddedWebArea(role: role, urlObj: vals[kAXURLAttribute as CFString]) {
+                        continue
+                    }
+                    let subrole = vals[kAXSubroleAttribute as CFString] as? String ?? ""
+                    let descLower = (vals[kAXDescriptionAttribute as CFString] as? String ?? "").lowercased()
+                    if dialogs.isEmpty && (subrole == "AXLandmarkNavigation" || descLower == "sidebar") {
+                        continue
+                    }
+
+                    let children = (vals[kAXChildrenAttribute as CFString] as? [AXUIElement]) ?? []
+                    if clickableItemRoles.contains(role) {
+                        // 仅读取自身的 title/description 和直接 AXStaticText 子节点，绝不读取 AXTextField 的 value
+                        var texts: [String] = []
+                        if let t = vals[kAXTitleAttribute as CFString] as? String { texts.append(t) }
+                        if let d = vals[kAXDescriptionAttribute as CFString] as? String { texts.append(d) }
+                        if !children.isEmpty && children.count <= 8 {
+                            let childAttrs: [CFString] = [kAXRoleAttribute as CFString, kAXValueAttribute as CFString, kAXTitleAttribute as CFString]
+                            for ch in children {
+                                let cv = copyMultipleAttributes(ch, childAttrs)
+                                let cr = cv[kAXRoleAttribute as CFString] as? String ?? ""
+                                if inputRoles.contains(cr) { continue }
+                                if cr == (kAXStaticTextRole as String) {
+                                    if let v = cv[kAXValueAttribute as CFString] as? String, !v.isEmpty { texts.append(v) }
+                                    if let t = cv[kAXTitleAttribute as CFString] as? String, !t.isEmpty { texts.append(t) }
+                                }
+                            }
                         }
+                        let matched = texts.map { normalizeForMatch($0) }.contains(normalizedTitle)
+                        if matched {
+                            AXUIElementPerformAction(root, kAXRaiseAction as CFString)
+                            if triggerPress(on: node) {
+                                return true
+                            }
+                        }
+                    }
+
+                    if !children.isEmpty {
+                        queue.append(contentsOf: children.prefix(200))
                     }
                 }
             }
         }
+        return false
+    }
+
+    private func findDialogContainers(in root: AXUIElement, maxNodes: Int) -> [AXUIElement] {
+        let attrs: [CFString] = [
+            kAXRoleAttribute as CFString,
+            kAXSubroleAttribute as CFString,
+            kAXURLAttribute as CFString,
+            kAXChildrenAttribute as CFString
+        ]
+        var found: [AXUIElement] = []
+        var queue: [AXUIElement] = [root]
+        var head = 0
+        var visited = 0
+        while head < queue.count && visited < maxNodes {
+            let node = queue[head]
+            head += 1
+            visited += 1
+            let vals = copyMultipleAttributes(node, attrs)
+            let role = vals[kAXRoleAttribute as CFString] as? String ?? ""
+            if isExternalEmbeddedWebArea(role: role, urlObj: vals[kAXURLAttribute as CFString]) {
+                continue
+            }
+            let subrole = vals[kAXSubroleAttribute as CFString] as? String ?? ""
+            if subrole == "AXDialog" || subrole == "AXLandmarkDialog" || role == "AXSheet" || role == "AXPopover" {
+                found.append(node)
+                continue
+            }
+            if let children = vals[kAXChildrenAttribute as CFString] as? [AXUIElement], !children.isEmpty {
+                queue.append(contentsOf: children.prefix(120))
+            }
+        }
+        return found
+    }
+
+    private func findAntigravityPickerSearchField(in appElement: AXUIElement) -> AXUIElement? {
+        var focusedRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+           let focused = focusedRef {
+            let elem = focused as! AXUIElement
+            let role = axStringAttribute(elem, kAXRoleAttribute as CFString) ?? ""
+            if role == (kAXTextFieldRole as String) || role == "AXSearchField" || role == "AXComboBox" {
+                return elem
+            }
+        }
+        let attrs: [CFString] = [
+            kAXRoleAttribute as CFString,
+            kAXSubroleAttribute as CFString,
+            kAXURLAttribute as CFString,
+            kAXPlaceholderValueAttribute as CFString,
+            kAXChildrenAttribute as CFString
+        ]
+        for root in collectWindowRoots(for: appElement) {
+            let dialogs = findDialogContainers(in: root, maxNodes: 800)
+            let starts = dialogs.isEmpty ? [root] : dialogs
+            for start in starts {
+                var queue: [AXUIElement] = [start]
+                var head = 0
+                var visited = 0
+                while head < queue.count && visited < 800 {
+                    let node = queue[head]
+                    head += 1
+                    visited += 1
+                    let vals = copyMultipleAttributes(node, attrs)
+                    let role = vals[kAXRoleAttribute as CFString] as? String ?? ""
+                    if isExternalEmbeddedWebArea(role: role, urlObj: vals[kAXURLAttribute as CFString]) { continue }
+                    if role == (kAXTextFieldRole as String) || role == "AXSearchField" || role == "AXComboBox" {
+                        let placeholder = (vals[kAXPlaceholderValueAttribute as CFString] as? String ?? "").lowercased()
+                        if placeholder.contains("search") || placeholder.contains("conversation") || !dialogs.isEmpty {
+                            return node
+                        }
+                    }
+                    if let children = vals[kAXChildrenAttribute as CFString] as? [AXUIElement], !children.isEmpty {
+                        queue.append(contentsOf: children.prefix(120))
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private func isSearchFieldPopulated(searchField: AXUIElement?, appElement: AXUIElement) -> Bool {
+        if let field = searchField,
+           let val = axStringAttribute(field, kAXValueAttribute as CFString)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !val.isEmpty {
+            return true
+        }
+        var focusedRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+           let focused = focusedRef {
+            let elem = focused as! AXUIElement
+            if let val = axStringAttribute(elem, kAXValueAttribute as CFString)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !val.isEmpty {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - B7：侧栏精确匹配（DeepSeek 严格全等 + role 过滤，去模糊 contains）
@@ -1361,8 +1983,10 @@ final class SessionNavigator {
             // DeepSeek 仅允许交互/侧栏行角色全等匹配，绝不匹配正文 AXStaticText，也绝不做 contains 模糊匹配
             if !normalizedTitle.isEmpty && (!exactSidebarOnly || allowedSidebarRoles.contains(role)) {
                 let candidates = collectCandidateTexts(vals: vals, children: children)
-                for c in candidates where c == normalizedTitle {
-                    return node
+                for c in candidates {
+                    if c == normalizedTitle || stripClaudeSidebarStatusSuffixes(c) == normalizedTitle {
+                        return node
+                    }
                 }
             }
 
@@ -1395,16 +2019,18 @@ final class SessionNavigator {
         return roots
     }
 
-    /// 定位侧栏 Landmark 容器（Navigation / Complementary / Sidebar），跳过 AXLandmarkMain
-    private func findSidebarContainers(in root: AXUIElement, maxNodes: Int) -> [AXUIElement] {
+    /// 定位侧栏 Landmark 容器（Navigation / Complementary / Sidebar），跳过 AXLandmarkMain；Antigravity 下同时跳过内嵌外部网页
+    private func findSidebarContainers(in root: AXUIElement, maxNodes: Int, skipExternalWebAreas: Bool = false) -> [AXUIElement] {
         let attrs: [CFString] = [
             kAXRoleAttribute as CFString,
             kAXSubroleAttribute as CFString,
+            kAXURLAttribute as CFString,
             kAXDescriptionAttribute as CFString,
             kAXTitleAttribute as CFString,
             kAXChildrenAttribute as CFString
         ]
-        var found: [AXUIElement] = []
+        var preferred: [AXUIElement] = []
+        var fallback: [AXUIElement] = []
         var queue: [AXUIElement] = [root]
         var head = 0
         var visited = 0
@@ -1415,25 +2041,75 @@ final class SessionNavigator {
             visited += 1
 
             let vals = copyMultipleAttributes(node, attrs)
+            let role = vals[kAXRoleAttribute as CFString] as? String ?? ""
+            if skipExternalWebAreas && isExternalEmbeddedWebArea(role: role, urlObj: vals[kAXURLAttribute as CFString]) {
+                continue
+            }
             let subrole = vals[kAXSubroleAttribute as CFString] as? String ?? ""
             if subrole == "AXLandmarkMain" {
                 continue
             }
             let desc = (vals[kAXDescriptionAttribute as CFString] as? String ?? "").lowercased()
             let title = (vals[kAXTitleAttribute as CFString] as? String ?? "").lowercased()
-            if subrole == "AXLandmarkNavigation"
-                || subrole == "AXLandmarkComplementary"
-                || desc == "sidebar"
-                || desc == "侧边栏"
-                || title == "侧边栏" {
-                found.append(node)
+            if desc == "sidebar" || desc == "侧边栏" || title == "侧边栏" {
+                preferred.append(node)
+                continue
+            }
+            if (subrole == "AXLandmarkNavigation" || subrole == "AXLandmarkComplementary")
+                && desc != "breadcrumb"
+                && desc != "conversation turns" {
+                fallback.append(node)
                 continue
             }
             if let children = vals[kAXChildrenAttribute as CFString] as? [AXUIElement], !children.isEmpty {
                 queue.append(contentsOf: children.prefix(120))
             }
         }
-        return found
+        return preferred.isEmpty ? fallback : preferred
+    }
+
+    /// 识别内嵌浏览器外部网页或 data: 空白页的 AXWebArea，遍历宿主 UI 时直接剪枝，避免外部网页 DOM 耗尽节点预算
+    private func isExternalEmbeddedWebArea(role: String, urlObj: AnyObject?) -> Bool {
+        guard role == "AXWebArea", let urlStr = extractURLString(urlObj)?.lowercased(), !urlStr.isEmpty else {
+            return false
+        }
+        if urlStr.hasPrefix("http://127.0.0.1")
+            || urlStr.hasPrefix("http://localhost")
+            || urlStr.hasPrefix("file://")
+            || urlStr.hasPrefix("app://")
+            || urlStr.hasPrefix("vscode-") {
+            return false
+        }
+        return urlStr.hasPrefix("http://")
+            || urlStr.hasPrefix("https://")
+            || urlStr.hasPrefix("data:")
+            || urlStr.hasPrefix("about:")
+    }
+
+    /// 剥离 Claude.app 侧边栏 AXLink 尾部附带的状态文案，保证与纯会话标题一致
+    private func stripClaudeSidebarStatusSuffixes(_ normalized: String) -> String {
+        let suffixes = [
+            "需要您的输入", "需要输入", "等待批准", "等待授权", "请求权限",
+            "needs your input", "needs input", "waiting for you", "approval required",
+            "运行中", "思考中", "running", "thinking",
+            "未读回复", "未读", "unread reply", "unread"
+        ]
+        var text = normalized
+        var changed = true
+        while changed {
+            changed = false
+            for suffix in suffixes {
+                guard text.count > suffix.count, text.hasSuffix(suffix) else { continue }
+                let idx = text.index(text.endIndex, offsetBy: -suffix.count)
+                let prev = text[text.index(before: idx)]
+                if prev.isWhitespace || prev == "·" || prev == "," || prev == "，" {
+                    text = String(text[..<idx]).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "·,，")))
+                    changed = true
+                    break
+                }
+            }
+        }
+        return text
     }
 
     private func copyMultipleAttributes(_ element: AXUIElement, _ attrs: [CFString]) -> [CFString: AnyObject] {

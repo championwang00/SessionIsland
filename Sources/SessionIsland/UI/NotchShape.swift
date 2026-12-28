@@ -182,11 +182,14 @@ struct PulseDotView: View {
     let color: Color
     let isPulsing: Bool
     var size: CGFloat = 7
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let box = isPulsing ? size * 2.2 : size * 1.6
-        CAPulseDotRepresentable(nsColor: NSColor(color), isPulsing: isPulsing, dotSize: size)
+        let activePulse = isPulsing && !reduceMotion
+        let box = activePulse ? size * 2.1 : size * 1.6
+        CAPulseDotRepresentable(nsColor: NSColor(color), isPulsing: activePulse, dotSize: size)
             .frame(width: box, height: box)
+            .accessibilityHidden(true)
     }
 }
 

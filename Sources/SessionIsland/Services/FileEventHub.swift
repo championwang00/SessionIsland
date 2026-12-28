@@ -167,6 +167,10 @@ final class FileEventHub: @unchecked Sendable {
         case .grokBot:
             return path.hasSuffix(".blob")
         case .claude:
+            if path.contains("/Application Support/SessionIsland/") {
+                return path.contains("/claude-events/") && path.hasSuffix(".json")
+                    || path.hasSuffix("/dispatch-links.jsonl")
+            }
             return path.hasSuffix(".json") || path.hasSuffix(".jsonl")
         }
     }

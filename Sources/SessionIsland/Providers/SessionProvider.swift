@@ -86,7 +86,7 @@ extension CodexGPTProvider: SessionProvider {
                 kind: .gpt,
                 durationMs: ms,
                 itemCount: items?.count ?? 0,
-                source: "sqlite+rollout",
+                source: "sqlite+rollout+ax_observer",
                 degradedReason: items == nil ? "sqlite_busy_reuse_cache" : nil
             )
         )
@@ -167,7 +167,7 @@ extension ClaudeProvider: SessionProvider {
             (home as NSString).appendingPathComponent(".claude/projects"),
             (home as NSString).appendingPathComponent("Library/Application Support/Claude/claude-code-sessions"),
             (home as NSString).appendingPathComponent("Library/Application Support/Claude/local-agent-mode-sessions"),
-            (home as NSString).appendingPathComponent("Library/Application Support/SessionIsland/claude-events")
+            (home as NSString).appendingPathComponent("Library/Application Support/SessionIsland")
         ]
     }
 

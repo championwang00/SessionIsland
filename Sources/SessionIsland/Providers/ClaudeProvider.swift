@@ -15,6 +15,7 @@ struct ClaudeProvider: Sendable {
     private let registryDir: String
     private let configPath: String
     private let claudeEventsDir: String
+    private let tmpTasksBaseDir: String
     private let enableLiveAX: Bool
     private let assumeDesktopAppAliveForTesting: Bool?
 
@@ -22,11 +23,13 @@ struct ClaudeProvider: Sendable {
     private static var cachedLiveSnapshot = LiveClaudeSnapshot()
     private static var cachedLiveAt: TimeInterval = 0
     private static let liveCacheTTL: TimeInterval = 3.0
+    private static let bgTasksCache = StatFileCache<[String]>(maxEntries: 256)
 
     init(
         homeDirectory: String = NSHomeDirectory(),
         enableLiveAX: Bool = true,
-        assumeDesktopAppAliveForTesting: Bool? = nil
+        assumeDesktopAppAliveForTesting: Bool? = nil,
+        tmpTasksBaseDir: String? = nil
     ) {
         self.home = homeDirectory
         self.projectsDir = (homeDirectory as NSString).appendingPathComponent(".claude/projects")
@@ -35,6 +38,7 @@ struct ClaudeProvider: Sendable {
         self.coworkSessionsDir = (homeDirectory as NSString).appendingPathComponent("Library/Application Support/Claude/local-agent-mode-sessions")
         self.configPath = (homeDirectory as NSString).appendingPathComponent("Library/Application Support/Claude/config.json")
         self.claudeEventsDir = (homeDirectory as NSString).appendingPathComponent("Library/Application Support/SessionIsland/claude-events")
+        self.tmpTasksBaseDir = tmpTasksBaseDir ?? "/private/tmp/claude-\(getuid())"
         self.enableLiveAX = enableLiveAX
         self.assumeDesktopAppAliveForTesting = assumeDesktopAppAliveForTesting
     }
@@ -175,6 +179,111 @@ struct ClaudeProvider: Sendable {
         return out
     }
 
+    /// 当 `includeIdleHistory == false` 时，为活跃跨端/脱离进程子任务补齐其缺失的 Claude 空闲主会话上下文节点
+    func loadContextParentItems(forIds targetIds: Set<String>) -> [SessionItem] {
+        guard !targetIds.isEmpty else { return [] }
+        let fm = FileManager.default
+        let registry = loadRegistry()
+        var regByHost: [String: RegistryEntry] = [:]
+        var regBySession: [String: RegistryEntry] = [:]
+        for entry in registry {
+            regBySession[entry.sessionId] = entry
+            if let h = entry.hostSessionId { regByHost[h] = entry }
+        }
+
+        var items: [SessionItem] = []
+        var matchedIds = Set<String>()
+
+        if fm.fileExists(atPath: claudeSessionsDir) {
+            let (records, _) = loadDesktopRecords(accountUuid: currentAccountUuid())
+            for rec in records {
+                let hitLocal = targetIds.contains(rec.localSessionId)
+                let hitCli = rec.cliSessionId.map { targetIds.contains($0) } ?? false
+                guard hitLocal || hitCli else { continue }
+                let reg = regByHost[rec.localSessionId] ?? rec.cliSessionId.flatMap { regBySession[$0] }
+                let wsPath = rec.cwd ?? reg?.cwd
+                let wsName = wsPath.flatMap { URL(fileURLWithPath: $0).lastPathComponent.nilIfEmpty }
+                let rawTitle = rec.title ?? reg?.name ?? wsName ?? "Claude 会话"
+                let updatedSec = max(rec.turnOpenSec, rec.lastActivitySec, rec.lastTurnEdgeSec, rec.latestUserFrameSec, rec.createdAtSec)
+                let lastUsedSec = max(updatedSec, rec.lastFocusedSec)
+                let deepLink = "claude://code/continue?session=\(rec.localSessionId)&source=spotlight"
+                items.append(
+                    SessionItem(
+                        key: "claude:\(rec.localSessionId)",
+                        rawId: rec.localSessionId,
+                        provider: .claude,
+                        title: TextSanitizer.cleanPreview(rawTitle, maxLength: 60),
+                        subtitle: wsName ?? "Claude",
+                        phase: .idleRead,
+                        updatedAt: Date(timeIntervalSince1970: updatedSec),
+                        lastUsedAt: Date(timeIntervalSince1970: lastUsedSec),
+                        lastUserInputAt: rec.latestUserFrameSec > 0 ? Date(timeIntervalSince1970: rec.latestUserFrameSec) : nil,
+                        workspacePath: wsPath,
+                        projectId: nil,
+                        hostId: nil,
+                        stepCount: nil,
+                        subagentCount: 0,
+                        isCurrentlyFocusedInClient: false,
+                        isAutomation: false,
+                        isMarkedUnread: false,
+                        deepLinkURL: deepLink,
+                        filterPageURL: "claude://code/main-window?source=desktop_action",
+                        fallbackWebURL: nil,
+                        explain: "context parent for active child",
+                        hostPid: reg?.pid,
+                        parentKey: rec.parentLocalSessionId.map { "claude:\($0)" },
+                        aliasIds: rec.cliSessionId.map { [$0] }
+                    )
+                )
+                matchedIds.insert(rec.localSessionId)
+                if let cli = rec.cliSessionId { matchedIds.insert(cli) }
+            }
+        }
+
+        // 兜底：若目标 ID 仅存在于存活注册表（无桌面记录）
+        for entry in registry {
+            let keyId = entry.hostSessionId ?? entry.sessionId
+            guard targetIds.contains(keyId) || targetIds.contains(entry.sessionId),
+                  !matchedIds.contains(keyId),
+                  !matchedIds.contains(entry.sessionId) else { continue }
+            let wsName = entry.cwd.flatMap { URL(fileURLWithPath: $0).lastPathComponent.nilIfEmpty }
+            let rawTitle = entry.name ?? wsName ?? "Claude 会话"
+            let updatedAt = Date(timeIntervalSince1970: entry.updatedAtSec > 0 ? entry.updatedAtSec : Date().timeIntervalSince1970)
+            let deepLink = entry.hostSessionId.map { "claude://code/continue?session=\($0)&source=spotlight" }
+            items.append(
+                SessionItem(
+                    key: "claude:\(keyId)",
+                    rawId: keyId,
+                    provider: .claude,
+                    title: TextSanitizer.cleanPreview(rawTitle, maxLength: 60),
+                    subtitle: wsName ?? "Claude",
+                    phase: .idleRead,
+                    updatedAt: updatedAt,
+                    lastUsedAt: updatedAt,
+                    lastUserInputAt: nil,
+                    workspacePath: entry.cwd,
+                    projectId: nil,
+                    hostId: nil,
+                    stepCount: nil,
+                    subagentCount: 0,
+                    isCurrentlyFocusedInClient: false,
+                    isAutomation: false,
+                    isMarkedUnread: false,
+                    deepLinkURL: deepLink,
+                    filterPageURL: "claude://code/main-window?source=desktop_action",
+                    fallbackWebURL: nil,
+                    explain: "context parent from registry",
+                    hostPid: entry.pid,
+                    parentKey: nil,
+                    aliasIds: entry.hostSessionId == nil ? nil : [entry.sessionId]
+                )
+            )
+            matchedIds.insert(keyId)
+            matchedIds.insert(entry.sessionId)
+        }
+        return items
+    }
+
     // MARK: - 桌面会话记录
 
     struct DesktopRecord {
@@ -192,6 +301,7 @@ struct ClaudeProvider: Sendable {
         let interruptedAwaitingPerson: Bool
         let postSummary: [String: Any]?
         let sortRankSec: TimeInterval
+        let parentLocalSessionId: String?
     }
 
     /// 只读当前账号目录（无法确定账号时读取全部并按 sessionId 去重，取最近活动的一份）
@@ -253,6 +363,20 @@ struct ClaudeProvider: Sendable {
                     else if iap == nil || iap is NSNull { awaitingPerson = false }
                     else { awaitingPerson = true }
 
+                    let spawnedFrom = json["spawnedFrom"] as? [String: Any]
+                    let startChain = json["startChain"] as? [String: Any]
+                    let spawnedParentId = (spawnedFrom?["sessionId"] as? String)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                    let chainParentId: String?
+                    if let depth = (startChain?["depth"] as? NSNumber)?.intValue, depth > 0 {
+                        chainParentId = (startChain?["firstSessionId"] as? String)?
+                            .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                    } else {
+                        chainParentId = nil
+                    }
+                    let rawParentId = spawnedParentId ?? chainParentId
+                    let parentLocalSessionId = (rawParentId != nil && rawParentId != localSessionId) ? rawParentId : nil
+
                     let rec = DesktopRecord(
                         localSessionId: localSessionId,
                         cliSessionId: cliSessionId,
@@ -268,7 +392,8 @@ struct ClaudeProvider: Sendable {
                         needsUser: needsUser,
                         interruptedAwaitingPerson: awaitingPerson,
                         postSummary: json["postTurnSummary"] as? [String: Any],
-                        sortRankSec: max(turnOpenSec, lastActivitySec, latestUserFrameSec, createdAtSec)
+                        sortRankSec: max(turnOpenSec, lastActivitySec, latestUserFrameSec, createdAtSec),
+                        parentLocalSessionId: parentLocalSessionId
                     )
                     if let existing = byId[localSessionId], existing.sortRankSec >= rec.sortRankSec { continue }
                     byId[localSessionId] = rec
@@ -337,6 +462,7 @@ struct ClaudeProvider: Sendable {
         let lastTurnEdgeSec: TimeInterval
         let lastFocusedSec: TimeInterval
         let hasPendingPerms: Bool
+        let parentSessionId: String?
     }
 
     func loadCoworkRecords(accountUuid: String?) -> [CoworkRecord] {
@@ -359,6 +485,8 @@ struct ClaudeProvider: Sendable {
 
                 let sid = (json["sessionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
                     ?? String(fileName.dropLast(5))
+                let cwSpawned = (json["spawnedFrom"] as? [String: Any])?["sessionId"] as? String
+                let cwParentId = cwSpawned?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
                 let rec = CoworkRecord(
                     sessionId: sid,
                     cliSessionId: (json["cliSessionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
@@ -370,7 +498,8 @@ struct ClaudeProvider: Sendable {
                     turnOpenSec: normalizeTimestampSeconds(json["turnOpenAt"]),
                     lastTurnEdgeSec: normalizeTimestampSeconds(json["lastTurnEdgeAt"]),
                     lastFocusedSec: normalizeTimestampSeconds(json["lastFocusedAt"]),
-                    hasPendingPerms: ((json["pendingToolPermissions"] as? [Any])?.isEmpty == false)
+                    hasPendingPerms: ((json["pendingToolPermissions"] as? [Any])?.isEmpty == false),
+                    parentSessionId: (cwParentId != nil && cwParentId != sid) ? cwParentId : nil
                 )
                 if let prev = byId[sid], prev.lastActivitySec >= rec.lastActivitySec { continue }
                 byId[sid] = rec
@@ -388,6 +517,7 @@ struct ClaudeProvider: Sendable {
         let hasRegistryDir = fm.fileExists(atPath: registryDir)
         guard hasSessionsDir || hasProjectsDir || hasRegistryDir else { return [] }
 
+        let receiptStore = ViewReceiptStore.shared
         let isClientFrontmost = (frontmostBundleId == SessionProviderKind.claude.bundleIdentifier)
         let claudeAppAlive = assumeDesktopAppAliveForTesting ?? !NSRunningApplication.runningApplications(withBundleIdentifier: SessionProviderKind.claude.bundleIdentifier)
             .filter { !$0.isTerminated }.isEmpty
@@ -432,6 +562,21 @@ struct ClaudeProvider: Sendable {
         let (records, managedCliIds) = hasSessionsDir ? loadDesktopRecords(accountUuid: account) : ([], [])
         let coworkRecords = fm.fileExists(atPath: coworkSessionsDir) ? loadCoworkRecords(accountUuid: account) : []
         let hookEvents = loadHookEvents()
+        let linkResolver = (home == NSHomeDirectory())
+            ? DispatchLinkResolver.shared
+            : DispatchLinkResolver(homeDirectory: home, snapshotTTL: 0)
+        var pinnedParentIds = linkResolver.knownParentIds(for: .claude)
+        // 同端原生主副关系（spawnedFrom / startChain）：将所有被引用的父会话 ID 纳入保留集，避免主会话空闲时副会话变孤儿
+        for rec in records {
+            if let pid = rec.parentLocalSessionId {
+                pinnedParentIds.insert(pid)
+            }
+        }
+        for cw in coworkRecords {
+            if let pid = cw.parentSessionId {
+                pinnedParentIds.insert(pid)
+            }
+        }
 
         var results: [SessionItem] = []
         var matchedLiveTitles: Set<String> = []
@@ -453,7 +598,7 @@ struct ClaudeProvider: Sendable {
 
             let wsName = rec.cwd.flatMap { URL(fileURLWithPath: $0).lastPathComponent.nilIfEmpty }
             let rawTitle = rec.title ?? reg?.name ?? wsName ?? "Claude 会话"
-            let normTitle = normalizeTitleForMatch(rawTitle)
+            let normTitle = Self.normalizeTitleForMatch(rawTitle)
             let liveSidebar = liveSnapshot.sidebarByTitle[normTitle]
             if liveSidebar != nil { matchedLiveTitles.insert(normTitle) }
 
@@ -510,9 +655,36 @@ struct ClaudeProvider: Sendable {
                 reasons.append("AX sidebar running")
             }
 
+            let key = "claude:\(rec.localSessionId)"
+            // 状态 2：回合已结束（非 busy、非 waiting），但会话进程仍存活且存在未完成的后台任务 / 子代理
+            var activeBgTasks: [String] = []
+            if !running && !waiting, let reg {
+                let bgEntry = rec.cliSessionId.flatMap { jsonlBySessionId[$0] } ?? jsonlBySessionId[reg.sessionId]
+                if let bgEntry {
+                    let tasksDir = (tmpTasksBaseDir as NSString).appendingPathComponent("\(bgEntry.folder)/\(bgEntry.sessionId)/tasks")
+                    activeBgTasks = Self.detectActiveBackgroundTasks(jsonlPath: bgEntry.fullPath, tasksDir: tasksDir)
+                }
+            }
+            let isBackgroundRunning = !running && !waiting && !activeBgTasks.isEmpty
+            if isBackgroundRunning {
+                reasons.append("background tasks active (\(activeBgTasks.count)): \(activeBgTasks.prefix(3).joined(separator: ","))")
+            }
+
+            let effectiveRunning: Bool
+            if running || isBackgroundRunning {
+                receiptStore.recordRunningNow(key: key)
+                effectiveRunning = true
+            } else if !waiting && receiptStore.isWithinRunningGracePeriod(key: key, graceSeconds: 3.5) {
+                effectiveRunning = true
+                reasons.append("running grace")
+            } else {
+                receiptStore.clearRunning(key: key)
+                effectiveRunning = false
+            }
+
             // 未读（推断，经 P1-5 校准）：回合边沿晚于最后聚焦且非运行
             var unread = false
-            if !running && !waiting {
+            if !effectiveRunning && !waiting {
                 if rec.lastTurnEdgeSec > 0 && rec.lastTurnEdgeSec > rec.lastFocusedSec {
                     unread = true
                     reasons.append("lastTurnEdgeAt>lastFocusedAt")
@@ -522,15 +694,17 @@ struct ClaudeProvider: Sendable {
                 }
             }
 
+            let isPinnedParent = pinnedParentIds.contains(rec.localSessionId)
+                || (rec.cliSessionId.map { pinnedParentIds.contains($0) } ?? false)
             let phase: SessionPhase
             if waiting {
                 phase = .waitingInput
-            } else if running {
+            } else if effectiveRunning {
                 phase = .running
             } else if unread {
                 phase = .completedUnread
-            } else if includeIdleHistory && idleKept < 25 {
-                idleKept += 1
+            } else if isPinnedParent || (includeIdleHistory && idleKept < 25) {
+                if !isPinnedParent { idleKept += 1 }
                 phase = .idleRead
             } else {
                 continue
@@ -541,6 +715,8 @@ struct ClaudeProvider: Sendable {
             var detailPreview: String?
             if waiting, let wf = reg?.waitingFor ?? hook?.waitingFor {
                 detailPreview = "等待：\(wf)"
+            } else if isBackgroundRunning {
+                detailPreview = "后台任务运行中 (\(activeBgTasks.count))"
             } else if !needsAction.isEmpty {
                 detailPreview = TextSanitizer.cleanPreview(needsAction, maxLength: 85)
             } else if !statusDetail.isEmpty {
@@ -552,13 +728,14 @@ struct ClaudeProvider: Sendable {
 
             let updatedSec = max(rec.turnOpenSec, rec.lastActivitySec, rec.lastTurnEdgeSec, rec.latestUserFrameSec, rec.createdAtSec)
             let lastUsedSec = max(updatedSec, rec.lastFocusedSec)
-            let deepLink = phase == .waitingInput
-                ? "claude://code/needs-input?session=\(rec.localSessionId)&source=spotlight"
-                : "claude://code/continue?session=\(rec.localSessionId)&source=spotlight"
+            // 统一使用 /code/continue?session=：Claude.app 的 /code/needs-input 仅检索 pendingToolPermissions 列表，
+            // 对 AskUserQuestion / turnWrapUp.needsUser / Hook 等待处理会话会查不到并回退到 /new 新对话；
+            // /code/continue 直接查全量未归档会话并支持独立窗口直聚焦，全状态均可精准命中。
+            let deepLink = "claude://code/continue?session=\(rec.localSessionId)&source=spotlight"
 
             results.append(
                 SessionItem(
-                    key: "claude:\(rec.localSessionId)",
+                    key: key,
                     rawId: rec.localSessionId,
                     provider: .claude,
                     title: TextSanitizer.cleanPreview(rawTitle, maxLength: 60),
@@ -576,10 +753,13 @@ struct ClaudeProvider: Sendable {
                     isAutomation: false,
                     isMarkedUnread: unread,
                     deepLinkURL: deepLink,
-                    filterPageURL: "claude://code/needs-input?source=desktop_action",
+                    filterPageURL: "claude://code/main-window?source=desktop_action",
                     fallbackWebURL: nil,
                     explain: reasons.isEmpty ? "desktop record idle" : reasons.joined(separator: "; "),
-                    hostPid: reg?.pid
+                    hostPid: reg?.pid,
+                    parentKey: rec.parentLocalSessionId.map { "claude:\($0)" },
+                    aliasIds: rec.cliSessionId.map { [$0] },
+                    statusLabelOverride: isBackgroundRunning ? "后台进行中" : nil
                 )
             )
         }
@@ -618,21 +798,36 @@ struct ClaudeProvider: Sendable {
                 reasons.append("hook event=\(hook.event)")
             }
 
+            let cwKey = "claude:cowork:\(cw.sessionId)"
+            let effectiveCwRunning: Bool
+            if running {
+                receiptStore.recordRunningNow(key: cwKey)
+                effectiveCwRunning = true
+            } else if !waiting && receiptStore.isWithinRunningGracePeriod(key: cwKey, graceSeconds: 3.5) {
+                effectiveCwRunning = true
+                reasons.append("running grace")
+            } else {
+                receiptStore.clearRunning(key: cwKey)
+                effectiveCwRunning = false
+            }
+
             var unread = false
-            if !running && !waiting && cw.lastTurnEdgeSec > 0 && cw.lastTurnEdgeSec > cw.lastFocusedSec {
+            if !effectiveCwRunning && !waiting && cw.lastTurnEdgeSec > 0 && cw.lastTurnEdgeSec > cw.lastFocusedSec {
                 unread = true
                 reasons.append("cowork lastTurnEdgeAt>lastFocusedAt")
             }
 
+            let isPinnedCwParent = pinnedParentIds.contains(cw.sessionId)
+                || (cw.cliSessionId.map { pinnedParentIds.contains($0) } ?? false)
             let phase: SessionPhase
             if waiting {
                 phase = .waitingInput
-            } else if running {
+            } else if effectiveCwRunning {
                 phase = .running
             } else if unread {
                 phase = .completedUnread
-            } else if includeIdleHistory && idleKept < 25 {
-                idleKept += 1
+            } else if isPinnedCwParent || (includeIdleHistory && idleKept < 25) {
+                if !isPinnedCwParent { idleKept += 1 }
                 phase = .idleRead
             } else {
                 continue
@@ -644,7 +839,7 @@ struct ClaudeProvider: Sendable {
             let lastUsedSec = max(updatedSec, cw.lastFocusedSec)
             results.append(
                 SessionItem(
-                    key: "claude:cowork:\(cw.sessionId)",
+                    key: cwKey,
                     rawId: cw.sessionId,
                     provider: .claude,
                     title: TextSanitizer.cleanPreview(rawTitle, maxLength: 60),
@@ -662,15 +857,24 @@ struct ClaudeProvider: Sendable {
                     isAutomation: false,
                     isMarkedUnread: unread,
                     deepLinkURL: nil,
-                    filterPageURL: "claude://code/needs-input?source=desktop_action",
+                    filterPageURL: "claude://code/main-window?source=desktop_action",
                     fallbackWebURL: nil,
                     explain: reasons.joined(separator: "; "),
-                    hostPid: reg?.pid
+                    hostPid: reg?.pid,
+                    parentKey: cw.parentSessionId.map { "claude:cowork:\($0)" },
+                    aliasIds: cw.cliSessionId.map { [$0] }
                 )
             )
         }
 
         // 4. 侧边栏中未落盘到 local_*.json 的会话（远端 / Web），完全以 Claude.app 自身 UI 为准
+        var emittedKeyByNormTitle: [String: String] = [:]
+        for item in results {
+            let norm = Self.normalizeTitleForMatch(item.title)
+            if !norm.isEmpty && emittedKeyByNormTitle[norm] == nil {
+                emittedKeyByNormTitle[norm] = item.key
+            }
+        }
         for (normTitle, entry) in liveSnapshot.sidebarByTitle where !matchedLiveTitles.contains(normTitle) {
             let isAuthOnThis = liveSnapshot.mainPaneHasAuthButtons
                 && (liveSnapshot.activeMainTitleNorm.map { normTitle == $0 || normTitle.contains($0) || $0.contains(normTitle) } ?? false)
@@ -678,6 +882,10 @@ struct ClaudeProvider: Sendable {
             guard isWaiting || entry.isRunning || entry.isUnread else { continue }
             let phase: SessionPhase = isWaiting ? .waitingInput : (entry.isRunning ? .running : .completedUnread)
             let subText = isWaiting ? "Claude Desktop · 等待处理" : (entry.isRunning ? "Claude Desktop · 运行中" : "Claude Desktop · 未读回复")
+            let resolvedParentKey: String? = entry.spawnedFromTitle.flatMap { parentRaw in
+                let parentNorm = Self.normalizeTitleForMatch(parentRaw)
+                return parentNorm.isEmpty ? nil : emittedKeyByNormTitle[parentNorm]
+            }
             let nowDate = Date()
             results.append(
                 SessionItem(
@@ -699,34 +907,56 @@ struct ClaudeProvider: Sendable {
                     isAutomation: false,
                     isMarkedUnread: entry.isUnread,
                     deepLinkURL: nil,
-                    filterPageURL: "claude://code/needs-input?source=desktop_action",
+                    filterPageURL: "claude://code/main-window?source=desktop_action",
                     fallbackWebURL: nil,
-                    explain: "AX sidebar only (no local record)"
+                    explain: "AX sidebar only (no local record)",
+                    parentKey: resolvedParentKey
                 )
             )
         }
 
-        // 5. 纯 CLI 会话：以注册表为主键，只显示运行 / 等待（纯 CLI 无原生未读，不造未读）
+        // 5. 纯 CLI 会话：以注册表为主键，只显示运行 / 后台进行中 / 等待（纯 CLI 无原生未读，不造未读）
         for reg in regBySession.values where !consumedRegistrySessions.contains(reg.sessionId) {
             if reg.entrypoint == "claude-desktop" && managedCliIds.contains(reg.sessionId) { continue }
             let hook = hookEvents[reg.sessionId]
             let hookWaiting = isHookWaitingActive(hook, reg: reg, turnOpenSec: 0, lastTurnEdgeSec: 0)
             let phase: SessionPhase
             var cliExplain = "CLI registry pid=\(reg.pid) status=\(reg.status) entrypoint=\(reg.entrypoint ?? "-")"
+            var activeBgTasks: [String] = []
+            var isCliBgRunning = false
             if hookWaiting || reg.status == "waiting" {
                 phase = .waitingInput
                 if let hook, hookWaiting { cliExplain += "; hook=\(hook.event)" }
             } else if reg.status == "busy" {
                 phase = .running
             } else {
-                guard includeIdleHistory else { continue }
-                phase = .idleRead
+                if let entry = jsonlBySessionId[reg.sessionId] {
+                    let tasksDir = (tmpTasksBaseDir as NSString).appendingPathComponent("\(entry.folder)/\(entry.sessionId)/tasks")
+                    activeBgTasks = Self.detectActiveBackgroundTasks(jsonlPath: entry.fullPath, tasksDir: tasksDir)
+                }
+                if !activeBgTasks.isEmpty {
+                    phase = .running
+                    isCliBgRunning = true
+                    cliExplain += "; background tasks active (\(activeBgTasks.count)): \(activeBgTasks.prefix(3).joined(separator: ","))"
+                } else {
+                    let isPinnedReg = pinnedParentIds.contains(reg.sessionId)
+                        || (reg.hostSessionId.map { pinnedParentIds.contains($0) } ?? false)
+                    guard includeIdleHistory || isPinnedReg else { continue }
+                    phase = .idleRead
+                }
             }
             let tail = jsonlBySessionId[reg.sessionId].flatMap { readTailAndParse(path: $0.fullPath, maxBytes: 32_768) }
             let cwd = reg.cwd ?? tail?.cwd
             let wsName = cwd.flatMap { URL(fileURLWithPath: $0).lastPathComponent.nilIfEmpty }
             let title = reg.name ?? tail?.title ?? wsName ?? "Claude CLI 会话"
-            let detail = phase == .waitingInput ? (reg.waitingFor ?? hook?.waitingFor).map { "等待：\($0)" } : tail?.preview
+            let detail: String?
+            if phase == .waitingInput {
+                detail = (reg.waitingFor ?? hook?.waitingFor).map { "等待：\($0)" }
+            } else if isCliBgRunning {
+                detail = "后台任务运行中 (\(activeBgTasks.count))"
+            } else {
+                detail = tail?.preview
+            }
             let updated = max(reg.updatedAtSec, tail?.lastEventSec ?? 0)
             let date = Date(timeIntervalSince1970: updated > 0 ? updated : Date().timeIntervalSince1970)
             results.append(
@@ -752,66 +982,82 @@ struct ClaudeProvider: Sendable {
                     filterPageURL: nil,
                     fallbackWebURL: nil,
                     explain: cliExplain,
-                    hostPid: reg.pid
+                    hostPid: reg.pid,
+                    statusLabelOverride: isCliBgRunning ? "后台进行中" : nil
                 )
             )
             consumedRegistrySessions.insert(reg.sessionId)
         }
 
-        // 6. 历史纯 CLI 会话（无存活进程）：只进「最近」列表，不判运行、不造未读
+        // 6. 历史纯 CLI 会话（无存活进程）：只进「最近」列表，或作为已知派发父节点保留
+        let historyCandidates = jsonlBySessionId.values
+            .filter { !managedCliIds.contains($0.sessionId) && !consumedRegistrySessions.contains($0.sessionId) }
+            .sorted { $0.mtimeSec > $1.mtimeSec }
+        let selectedHistory: [JsonlFileEntry]
         if includeIdleHistory {
-            let history = jsonlBySessionId.values
-                .filter { !managedCliIds.contains($0.sessionId) && !consumedRegistrySessions.contains($0.sessionId) }
-                .sorted { $0.mtimeSec > $1.mtimeSec }
-                .prefix(20)
-            for cand in history {
-                guard let tail = readTailAndParse(path: cand.fullPath, maxBytes: 32_768), tail.lastEventSec > 0 else { continue }
-                let cwd = tail.cwd ?? decodeClaudeProjectFolder(cand.folder)
-                let wsName = cwd.flatMap { URL(fileURLWithPath: $0).lastPathComponent.nilIfEmpty }
-                let title = tail.title ?? wsName ?? "Claude 会话"
-                let date = Date(timeIntervalSince1970: tail.lastEventSec)
-                results.append(
-                    SessionItem(
-                        key: "claude:\(cand.sessionId)",
-                        rawId: cand.sessionId,
-                        provider: .claude,
-                        title: TextSanitizer.cleanPreview(title, maxLength: 60),
-                        subtitle: [wsName, tail.preview].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
-                        phase: .idleRead,
-                        updatedAt: date,
-                        lastUsedAt: date,
-                        lastUserInputAt: nil,
-                        workspacePath: cwd,
-                        projectId: nil,
-                        hostId: nil,
-                        stepCount: nil,
-                        subagentCount: 0,
-                        isCurrentlyFocusedInClient: false,
-                        isAutomation: false,
-                        isMarkedUnread: false,
-                        deepLinkURL: nil,
-                        filterPageURL: nil,
-                        fallbackWebURL: nil,
-                        explain: "CLI jsonl history (no live process)"
-                    )
+            let top20 = Array(historyCandidates.prefix(20))
+            let topIds = Set(top20.map(\.sessionId))
+            let extraPinned = historyCandidates.filter { pinnedParentIds.contains($0.sessionId) && !topIds.contains($0.sessionId) }
+            selectedHistory = top20 + extraPinned
+        } else if !pinnedParentIds.isEmpty {
+            selectedHistory = historyCandidates.filter { pinnedParentIds.contains($0.sessionId) }
+        } else {
+            selectedHistory = []
+        }
+        for cand in selectedHistory {
+            guard let tail = readTailAndParse(path: cand.fullPath, maxBytes: 32_768), tail.lastEventSec > 0 else { continue }
+            let cwd = tail.cwd ?? decodeClaudeProjectFolder(cand.folder)
+            let wsName = cwd.flatMap { URL(fileURLWithPath: $0).lastPathComponent.nilIfEmpty }
+            let title = tail.title ?? wsName ?? "Claude 会话"
+            let date = Date(timeIntervalSince1970: tail.lastEventSec)
+            results.append(
+                SessionItem(
+                    key: "claude:\(cand.sessionId)",
+                    rawId: cand.sessionId,
+                    provider: .claude,
+                    title: TextSanitizer.cleanPreview(title, maxLength: 60),
+                    subtitle: [wsName, tail.preview].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
+                    phase: .idleRead,
+                    updatedAt: date,
+                    lastUsedAt: date,
+                    lastUserInputAt: nil,
+                    workspacePath: cwd,
+                    projectId: nil,
+                    hostId: nil,
+                    stepCount: nil,
+                    subagentCount: 0,
+                    isCurrentlyFocusedInClient: false,
+                    isAutomation: false,
+                    isMarkedUnread: false,
+                    deepLinkURL: nil,
+                    filterPageURL: nil,
+                    fallbackWebURL: nil,
+                    explain: "CLI jsonl history (no live process)"
                 )
-            }
+            )
         }
 
         let actionable = results.filter { $0.phase.isActionable }
-        let idle = results.filter { !$0.phase.isActionable }
+        let idleAll = results.filter { !$0.phase.isActionable }
             .sorted { $0.lastUsedAt > $1.lastUsedAt }
-            .prefix(25)
-        return actionable + idle
+        let idleTop = Array(idleAll.prefix(25))
+        let idleTopKeys = Set(idleTop.map(\.key))
+        let extraPinnedIdle = idleAll.filter { item in
+            guard !idleTopKeys.contains(item.key) else { return false }
+            if pinnedParentIds.contains(item.rawId) { return true }
+            return item.aliasIds?.contains(where: { pinnedParentIds.contains($0) }) ?? false
+        }
+        return actionable + idleTop + extraPinnedIdle
     }
 
     // MARK: - 实时 Claude.app 侧边栏 AXLink 与命令授权按钮检测（3.0s TTL 缓存，单次最多扫 450 节点）
 
-    private struct LiveSidebarEntry {
+    struct LiveSidebarEntry: Equatable {
         let pureTitle: String
         var isWaiting = false
         var isRunning = false
         var isUnread = false
+        var spawnedFromTitle: String? = nil
     }
 
     private struct LiveClaudeSnapshot {
@@ -859,13 +1105,6 @@ struct ClaudeProvider: Sendable {
         var snapshot = LiveClaudeSnapshot()
         var remainingBudget = 450
 
-        let waitingSuffixes = [
-            "需要您的输入", "需要输入", "等待批准", "等待授权", "请求权限",
-            "Needs your input", "Needs input", "Waiting for you", "Approval required"
-        ]
-        let runningSuffixes = ["运行中", "思考中", "Running", "Thinking"]
-        let unreadSuffixes = ["未读回复", "未读", "Unread reply", "Unread"]
-
         for win in windows {
             if remainingBudget <= 0 { break }
 
@@ -889,7 +1128,7 @@ struct ClaudeProvider: Sendable {
                 if role == "AXWebArea", snapshot.activeMainTitleNorm == nil, !title.isEmpty {
                     let cleaned = cleanClaudeWindowTitle(title)
                     if !cleaned.isEmpty {
-                        snapshot.activeMainTitleNorm = normalizeTitleForMatch(cleaned)
+                        snapshot.activeMainTitleNorm = Self.normalizeTitleForMatch(cleaned)
                     }
                 }
                 if sidebarRoot == nil && (subrole == "AXLandmarkComplementary" || title == "侧边栏" || desc == "侧边栏" || desc == "Sidebar") {
@@ -922,18 +1161,16 @@ struct ClaudeProvider: Sendable {
                         ?? (axString(node, kAXDescriptionAttribute as CFString)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty)
                         ?? ""
                     if !rawTitle.isEmpty {
-                        let parsed = parseClaudeSidebarLinkTitle(
-                            rawTitle,
-                            waitingSuffixes: waitingSuffixes,
-                            runningSuffixes: runningSuffixes,
-                            unreadSuffixes: unreadSuffixes
-                        )
+                        let parsed = Self.parseSidebarLinkTitle(rawTitle)
                         if !parsed.pureTitle.isEmpty {
-                            let norm = normalizeTitleForMatch(parsed.pureTitle)
+                            let norm = Self.normalizeTitleForMatch(parsed.pureTitle)
                             if var existing = snapshot.sidebarByTitle[norm] {
                                 existing.isWaiting = existing.isWaiting || parsed.isWaiting
                                 existing.isRunning = existing.isRunning || parsed.isRunning
                                 existing.isUnread = existing.isUnread || parsed.isUnread
+                                if existing.spawnedFromTitle == nil {
+                                    existing.spawnedFromTitle = parsed.spawnedFromTitle
+                                }
                                 snapshot.sidebarByTitle[norm] = existing
                             } else {
                                 snapshot.sidebarByTitle[norm] = parsed
@@ -968,7 +1205,7 @@ struct ClaudeProvider: Sendable {
                         let headingText = (axString(node, kAXTitleAttribute as CFString) ?? "")
                             .trimmingCharacters(in: .whitespacesAndNewlines)
                         if !headingText.isEmpty && !headingText.hasPrefix("您说：") && !headingText.hasPrefix("Claude ") {
-                            snapshot.activeMainTitleNorm = normalizeTitleForMatch(headingText)
+                            snapshot.activeMainTitleNorm = Self.normalizeTitleForMatch(headingText)
                         }
                         continue
                     } else if role == (kAXButtonRole as String) {
@@ -1002,12 +1239,18 @@ struct ClaudeProvider: Sendable {
         return storeCache(snapshot)
     }
 
-    private func parseClaudeSidebarLinkTitle(
-        _ raw: String,
-        waitingSuffixes: [String],
-        runningSuffixes: [String],
-        unreadSuffixes: [String]
-    ) -> LiveSidebarEntry {
+    private static let sidebarWaitingSuffixes = [
+        "需要您的输入", "需要用户输入", "需要输入", "等待批准", "等待授权", "请求权限",
+        "Needs your input", "Needs user input", "Needs input", "Waiting for you", "Approval required"
+    ]
+    private static let sidebarRunningSuffixes = ["运行中", "思考中", "Running", "Thinking"]
+    private static let sidebarUnreadSuffixes = ["未读回复", "未读", "Unread reply", "Unread"]
+
+    /// 解析 Claude Desktop 侧边栏 AXLink 标题：
+    /// 1) 剥离末尾状态标签（未读回复 / 需要您的输入 / 运行中 等）
+    /// 2) 剥离同端副会话来源标签（如 `由 Claude 从 <父标题> 发起`、`Started by Claude from <parent>`），
+    ///    确保纯标题可与本地 `local_*.json` 精确对齐，避免副会话被误判为无本地记录的顶级会话。
+    static func parseSidebarLinkTitle(_ raw: String) -> LiveSidebarEntry {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         var isWaiting = false
         var isRunning = false
@@ -1016,7 +1259,7 @@ struct ClaudeProvider: Sendable {
         var stripped = true
         while stripped {
             stripped = false
-            for suffix in waitingSuffixes {
+            for suffix in sidebarWaitingSuffixes {
                 if let next = stripStatusSuffix(text, suffix: suffix) {
                     text = next
                     isWaiting = true
@@ -1025,7 +1268,7 @@ struct ClaudeProvider: Sendable {
                 }
             }
             if stripped { continue }
-            for suffix in runningSuffixes {
+            for suffix in sidebarRunningSuffixes {
                 if let next = stripStatusSuffix(text, suffix: suffix) {
                     text = next
                     isRunning = true
@@ -1034,7 +1277,7 @@ struct ClaudeProvider: Sendable {
                 }
             }
             if stripped { continue }
-            for suffix in unreadSuffixes {
+            for suffix in sidebarUnreadSuffixes {
                 if let next = stripStatusSuffix(text, suffix: suffix) {
                     text = next
                     isUnread = true
@@ -1044,15 +1287,54 @@ struct ClaudeProvider: Sendable {
             }
         }
 
+        let (pureTitle, spawnedFrom) = stripSpawnedFromSuffix(text)
         return LiveSidebarEntry(
-            pureTitle: text,
+            pureTitle: pureTitle,
             isWaiting: isWaiting,
             isRunning: isRunning,
-            isUnread: isUnread
+            isUnread: isUnread,
+            spawnedFromTitle: spawnedFrom
         )
     }
 
-    private func stripStatusSuffix(_ text: String, suffix: String) -> String? {
+    /// 剥离末尾的副会话来源描述：
+    /// - 中文：` 由 Claude 从 <父会话名> 发起`（兼容繁中 `發起`）
+    /// - 英文：` Started by Claude from <parent>` / ` Spawned by Claude from <parent>` / ` Created by Claude from <parent>`
+    private static func stripSpawnedFromSuffix(_ text: String) -> (pureTitle: String, parentTitle: String?) {
+        let trimChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "·,，"))
+        // 1. 中文格式：`<标题> 由 Claude 从 <父标题> 发起`
+        if text.hasSuffix("发起") || text.hasSuffix("發起") {
+            let markers = [" 由 Claude 从 ", " 由 Claude 從 ", " 由 claude 从 ", " 由 claude 從 "]
+            for marker in markers {
+                if let range = text.range(of: marker, options: [.backwards, .caseInsensitive]) {
+                    let prefix = String(text[..<range.lowerBound]).trimmingCharacters(in: trimChars)
+                    if !prefix.isEmpty {
+                        let parentPart = String(text[range.upperBound..<text.index(text.endIndex, offsetBy: -2)])
+                            .trimmingCharacters(in: trimChars)
+                        return (prefix, parentPart.isEmpty ? nil : parentPart)
+                    }
+                }
+            }
+        }
+        // 2. 英文格式：`<title> Started by Claude from <parent>` 等
+        let enMarkers = [
+            " started by claude from ",
+            " spawned by claude from ",
+            " created by claude from "
+        ]
+        for marker in enMarkers {
+            if let range = text.range(of: marker, options: [.backwards, .caseInsensitive]) {
+                let prefix = String(text[..<range.lowerBound]).trimmingCharacters(in: trimChars)
+                if !prefix.isEmpty {
+                    let parentPart = String(text[range.upperBound...]).trimmingCharacters(in: trimChars)
+                    return (prefix, parentPart.isEmpty ? nil : parentPart)
+                }
+            }
+        }
+        return (text, nil)
+    }
+
+    private static func stripStatusSuffix(_ text: String, suffix: String) -> String? {
         guard text.count > suffix.count else { return nil }
         let lowerText = text.lowercased()
         let lowerSuffix = suffix.lowercased()
@@ -1088,7 +1370,7 @@ struct ClaudeProvider: Sendable {
         return s
     }
 
-    private func normalizeTitleForMatch(_ raw: String) -> String {
+    private static func normalizeTitleForMatch(_ raw: String) -> String {
         raw.lowercased()
             .replacingOccurrences(of: "…", with: "")
             .components(separatedBy: .whitespacesAndNewlines)
@@ -1108,6 +1390,150 @@ struct ClaudeProvider: Sendable {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attr, &ref) == .success else { return nil }
         return ref as? String
+    }
+
+    // MARK: - 后台任务 / 异步子代理活跃检测（区分「回合结束但后台进行中」与「真正完成」）
+
+    private static let bgCmdIdRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: #"Command running in background with ID:\s*([A-Za-z0-9_-]+)"#, options: [])
+    }()
+    private static let bgAgentIdRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: #"agentId:\s*([A-Za-z0-9_-]+)"#, options: [])
+    }()
+    private static let taskNotifIdRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: #"<task-id>([A-Za-z0-9_-]+)</task-id>"#, options: [])
+    }()
+    private static let taskNotifStatusRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: #"<status>([A-Za-z0-9_-]+)</status>"#, options: [])
+    }()
+    private static let taskStoppedIdRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: #"(?:Successfully stopped task|No task found with ID):\s*([A-Za-z0-9_-]+)"#, options: [.caseInsensitive])
+    }()
+
+    /// 解析会话 jsonl 尾部（StatFileCache 缓存）并与 `/private/tmp/claude-<uid>/<proj>/<sid>/tasks/*.output` 交叉核对，
+    /// 返回当前已启动但尚未收到 `<task-notification>` 或 `TaskStop` 结束信号的后台任务 ID 列表。
+    static func detectActiveBackgroundTasks(jsonlPath: String, tasksDir: String?) -> [String] {
+        let openFromLog = bgTasksCache.getOrParse(path: jsonlPath) {
+            parseOpenBackgroundTasksFromLog(path: jsonlPath)
+        } ?? []
+        guard !openFromLog.isEmpty else { return [] }
+
+        guard let tasksDir, !tasksDir.isEmpty else {
+            return openFromLog
+        }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: tasksDir, isDirectory: &isDir), isDir.boolValue else {
+            return openFromLog
+        }
+        // 当 tasks 目录存在时，确认对应的 <taskId>.output 文件存在（允许软链接）
+        let fm = FileManager.default
+        return openFromLog.filter { taskId in
+            let outPath = (tasksDir as NSString).appendingPathComponent("\(taskId).output")
+            return fm.fileExists(atPath: outPath) || (try? fm.attributesOfItem(atPath: outPath)) != nil
+        }
+    }
+
+    private static func parseOpenBackgroundTasksFromLog(path: String) -> [String] {
+        guard let text = FileLockProbe.readTail(path: path, maxBytes: 1_500_000), !text.isEmpty else {
+            return []
+        }
+        guard text.contains("backgroundTaskId")
+                || text.contains("Command running in background with ID:")
+                || text.contains("Async agent launched successfully") else {
+            return []
+        }
+
+        var openOrder: [String] = []
+        var openSet = Set<String>()
+
+        func markStarted(_ id: String) {
+            guard !id.isEmpty else { return }
+            if openSet.insert(id).inserted {
+                openOrder.append(id)
+            }
+        }
+        func markFinished(_ id: String) {
+            guard !id.isEmpty else { return }
+            if openSet.remove(id) != nil {
+                openOrder.removeAll { $0 == id }
+            }
+        }
+
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            let line = String(rawLine)
+            let hasStartHint = line.contains("backgroundTaskId")
+                || line.contains("Command running in background with ID:")
+                || line.contains("Async agent launched successfully")
+            let hasNotifHint = line.contains("<task-notification>") && line.contains("<task-id>")
+            let hasStopHint = line.contains("Successfully stopped task:")
+                || line.contains("No task found with ID:")
+                || (line.contains("\"toolUseResult\"") && line.contains("\"task_id\""))
+            guard hasStartHint || hasNotifHint || hasStopHint else { continue }
+
+            // 1. 优先处理 JSON 结构化字段 toolUseResult（启动 backgroundTaskId / 终止 TaskStop task_id）
+            if (hasStartHint || hasStopHint),
+               let data = line.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let tur = obj["toolUseResult"] as? [String: Any] {
+                if hasStartHint,
+                   let bgId = (tur["backgroundTaskId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !bgId.isEmpty {
+                    markStarted(bgId)
+                }
+                if hasStopHint,
+                   let stopId = (tur["task_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !stopId.isEmpty {
+                    let msg = ((tur["message"] as? String) ?? "").lowercased()
+                    let status = ((tur["status"] as? String) ?? "").lowercased()
+                    let isStopped = msg.contains("successfully stopped")
+                        || msg.contains("stopped task")
+                        || msg.contains("not running")
+                        || msg.contains("already stopped")
+                        || msg.contains("already completed")
+                        || status == "stopped"
+                        || status == "killed"
+                        || status == "completed"
+                        || status == "failed"
+                    if isStopped {
+                        markFinished(stopId)
+                    }
+                }
+            }
+
+            let nsLine = line as NSString
+            let fullRange = NSRange(location: 0, length: nsLine.length)
+
+            if line.contains("Command running in background with ID:") {
+                for m in bgCmdIdRegex.matches(in: line, options: [], range: fullRange) where m.numberOfRanges >= 2 {
+                    markStarted(nsLine.substring(with: m.range(at: 1)))
+                }
+            }
+            if line.contains("Async agent launched successfully") {
+                for m in bgAgentIdRegex.matches(in: line, options: [], range: fullRange) where m.numberOfRanges >= 2 {
+                    markStarted(nsLine.substring(with: m.range(at: 1)))
+                }
+            }
+            if hasStopHint {
+                for m in taskStoppedIdRegex.matches(in: line, options: [], range: fullRange) where m.numberOfRanges >= 2 {
+                    markFinished(nsLine.substring(with: m.range(at: 1)))
+                }
+            }
+            if hasNotifHint {
+                var isStillRunning = false
+                if let sm = taskNotifStatusRegex.firstMatch(in: line, options: [], range: fullRange), sm.numberOfRanges >= 2 {
+                    let status = nsLine.substring(with: sm.range(at: 1)).lowercased()
+                    if status == "running" || status == "in_progress" {
+                        isStillRunning = true
+                    }
+                }
+                if !isStillRunning {
+                    for m in taskNotifIdRegex.matches(in: line, options: [], range: fullRange) where m.numberOfRanges >= 2 {
+                        markFinished(nsLine.substring(with: m.range(at: 1)))
+                    }
+                }
+            }
+        }
+        return openOrder
     }
 
     // MARK: - JSONL Tail 解析（仅预览 / 标题 / cwd，绝不用于判定运行）
@@ -1294,7 +1720,7 @@ struct ClaudeProvider: Sendable {
             let reg = regByHost[rec.localSessionId] ?? rec.cliSessionId.flatMap { regBySession[$0] }
             let hook = rec.cliSessionId.flatMap { hooks[$0] } ?? hooks[rec.localSessionId] ?? reg.flatMap { hooks[$0.sessionId] }
             let rawTitle = rec.title ?? reg?.name ?? "<untitled>"
-            let norm = normalizeTitleForMatch(rawTitle)
+            let norm = Self.normalizeTitleForMatch(rawTitle)
             let sb = live.sidebarByTitle[norm]
             let item = byRawId[rec.localSessionId]
             let phaseStr = item?.phase.rawValue ?? "filtered"

@@ -9,19 +9,25 @@ struct AntigravityProvider: Sendable {
     private let presenceDir: String
     private let brainDir: String
     private let enableLiveAX: Bool
+    private let assumeHostAliveForTesting: Bool?
 
     private static let liveCacheLock = NSLock()
     private static var cachedWaitingPermissionIds: Set<String> = []
     private static var cachedWaitingCheckedAt: TimeInterval = 0
     private static let liveCacheTTL: TimeInterval = 2.5
 
-    init(homeDirectory: String = NSHomeDirectory(), enableLiveAX: Bool = true) {
+    init(
+        homeDirectory: String = NSHomeDirectory(),
+        enableLiveAX: Bool = true,
+        assumeHostAliveForTesting: Bool? = nil
+    ) {
         self.baseDir = (homeDirectory as NSString).appendingPathComponent(".gemini/antigravity")
         self.dbPath = (baseDir as NSString).appendingPathComponent("conversation_summaries.db")
         self.annotationsDir = (baseDir as NSString).appendingPathComponent("annotations")
         self.presenceDir = (baseDir as NSString).appendingPathComponent("presence")
         self.brainDir = (baseDir as NSString).appendingPathComponent("brain")
         self.enableLiveAX = enableLiveAX
+        self.assumeHostAliveForTesting = assumeHostAliveForTesting
     }
 
     var watchPaths: [String] {
@@ -80,6 +86,8 @@ struct AntigravityProvider: Sendable {
 
         let receiptStore = ViewReceiptStore.shared
         let isClientFrontmost = (frontmostBundleId == SessionProviderKind.antigravity.bundleIdentifier)
+        let hostAlive = isAntigravityHostAlive()
+        let nowSec = Date().timeIntervalSince1970
 
         var results: [SessionItem] = []
         var idleKeptCount = 0
@@ -103,18 +111,31 @@ struct AntigravityProvider: Sendable {
             let notFullyIdle = row["not_fully_idle"]?.boolValue ?? false
             let activeSubs = activeSubIdsByParent[cid] ?? []
             let subCount = subagentCounts[cid] ?? 0
-            let rawRunning = (
+
+            let lastModified = DateParser.parseTimestamp(row["last_modified_time"]?.stringValue) ?? Date(timeIntervalSince1970: 0)
+            let lastUserInput = DateParser.parseTimestamp(row["last_user_input_time"]?.stringValue)
+            let lastModifiedSec = lastModified.timeIntervalSince1970
+            let lastUserInputSec = lastUserInput?.timeIntervalSince1970 ?? 0
+
+            let transcriptInspect = inspectTranscriptState(
+                conversationId: cid,
+                lastUserInputSec: lastUserInputSec,
+                hostAlive: hostAlive,
+                nowSec: nowSec
+            )
+            let subTranscriptWaiting = activeSubs.contains(where: {
+                inspectTranscriptState(conversationId: $0, lastUserInputSec: 0, hostAlive: hostAlive, nowSec: nowSec).pendingInteraction
+            })
+
+            let dbRunning = (
                 statusStr == "CASCADE_RUN_STATUS_RUNNING"
                 || statusStr == "CASCADE_RUN_STATUS_BUSY"
                 || statusStr == "CASCADE_RUN_STATUS_CANCELING"
                 || notFullyIdle
                 || subCount > 0
             )
-
-            let lastModified = DateParser.parseTimestamp(row["last_modified_time"]?.stringValue) ?? Date(timeIntervalSince1970: 0)
-            let lastUserInput = DateParser.parseTimestamp(row["last_user_input_time"]?.stringValue)
-            let lastModifiedSec = lastModified.timeIntervalSince1970
-            let lastUserInputSec = lastUserInput?.timeIntervalSince1970 ?? 0
+            let hasActiveBgTask = transcriptInspect.hasActiveBackgroundTask
+            let rawRunning = dbRunning || hasActiveBgTask
 
             let workspacePath = parseFirstWorkspacePath(row["workspace_uris"]?.stringValue)
             let rawProjectId = row["project_id"]?.stringValue
@@ -145,8 +166,7 @@ struct AntigravityProvider: Sendable {
             let isWaitingPermission = waitingPermissionIds.contains(cid)
                 || activeSubs.contains(where: { waitingPermissionIds.contains($0) })
             // A8：不再要求 isUnreadInApp —— 用户看过但尚未回答的提问 / 计划审批仍是「待处理」，直到回答为止
-            let hasTranscriptWaiting = hasPendingInteractionInTranscript(conversationId: cid, lastUserInputSec: lastUserInputSec)
-                || activeSubs.contains(where: { hasPendingInteractionInTranscript(conversationId: $0, lastUserInputSec: 0) })
+            let hasTranscriptWaiting = transcriptInspect.pendingInteraction || subTranscriptWaiting
             let isWaitingInApp = isWaitingPermission || hasTranscriptWaiting
 
             // 全局铁律：.waitingInput 必须放在 .running 之前！
@@ -189,8 +209,9 @@ struct AntigravityProvider: Sendable {
             var agReasons: [String] = []
             if isWaitingPermission { agReasons.append("AX permission card") }
             if hasTranscriptWaiting { agReasons.append("transcript/metadata pending") }
-            if rawRunning { agReasons.append("db status=\(statusStr) nfi=\(notFullyIdle ? 1 : 0) subs=\(subCount)") }
-            else if effectiveRunning { agReasons.append("running grace") }
+            if dbRunning { agReasons.append("db status=\(statusStr) nfi=\(notFullyIdle ? 1 : 0) subs=\(subCount)") }
+            if hasActiveBgTask { agReasons.append("transcript active background task") }
+            if !rawRunning && effectiveRunning { agReasons.append("running grace") }
             if isUnreadInApp { agReasons.append(annotation.markedAsUnread ? "marked_as_unread" : "lastModified>lastView") }
 
             results.append(
@@ -379,56 +400,89 @@ struct AntigravityProvider: Sendable {
         return val as? String
     }
 
-    private static let transcriptCacheLock = NSLock()
-    private static var transcriptCache: [String: (stat: FileLockProbe.StatInfo, pending: Bool)] = [:]
+    private func isAntigravityHostAlive() -> Bool {
+        if let override = assumeHostAliveForTesting { return override }
+        let currentPid = ProcessInfo.processInfo.processIdentifier
+        return !NSRunningApplication.runningApplications(withBundleIdentifier: SessionProviderKind.antigravity.bundleIdentifier)
+            .filter { $0.processIdentifier != currentPid && !$0.isTerminated }
+            .isEmpty
+    }
 
-    /// A8：以 transcript 末尾为准——最后一次「有意义」的步骤是 ask_question / RequestFeedback 的 PLANNER_RESPONSE，
-    /// 且其后没有 USER_INPUT、也没有新的 PLANNER_RESPONSE（模型继续推进 = 已回答）。
-    /// metadata 只认最新一份，且必须晚于最后一次用户输入。
-    private func hasPendingInteractionInTranscript(conversationId: String, lastUserInputSec: TimeInterval) -> Bool {
+    private struct TranscriptTailParsed {
+        var pendingInteraction: Bool = false
+        var hasActiveBackgroundTask: Bool = false
+    }
+
+    private static let transcriptCacheLock = NSLock()
+    private static var transcriptCache: [String: (stat: FileLockProbe.StatInfo, parsed: TranscriptTailParsed)] = [:]
+
+    /// A8 + 后台异步任务运行检测：
+    /// 1. 最后一次有意义的步骤是 ask_question / RequestFeedback 的 PLANNER_RESPONSE 且后续未回答 -> pendingInteraction
+    /// 2. 发起了非守护后台任务（GENERIC + RUNNING + "Tool is running as a background task with task id: ..."），
+    ///    且尚未收到该 taskId 的完成/唤醒/终止消息 -> 等待异步唤醒期间仍属「进行中」，绝不误判为 completedUnread 被一键已读隐藏。
+    private func inspectTranscriptState(
+        conversationId: String,
+        lastUserInputSec: TimeInterval,
+        hostAlive: Bool,
+        nowSec: TimeInterval
+    ) -> TranscriptTailParsed {
         let cidBrainDir = (brainDir as NSString).appendingPathComponent(conversationId)
         let transcriptPath = ((cidBrainDir as NSString)
             .appendingPathComponent(".system_generated/logs") as NSString)
             .appendingPathComponent("transcript.jsonl")
 
+        var result = TranscriptTailParsed()
         if let st = FileLockProbe.statInfo(transcriptPath) {
             Self.transcriptCacheLock.lock()
             let hit = Self.transcriptCache[transcriptPath]
             Self.transcriptCacheLock.unlock()
-            let pending: Bool
+            let parsed: TranscriptTailParsed
             if let hit, hit.stat == st {
-                pending = hit.pending
+                parsed = hit.parsed
             } else {
-                pending = parseTranscriptPending(path: transcriptPath)
+                parsed = parseTranscriptTail(path: transcriptPath)
                 Self.transcriptCacheLock.lock()
                 if Self.transcriptCache.count > 800 { Self.transcriptCache.removeAll(keepingCapacity: true) }
-                Self.transcriptCache[transcriptPath] = (st, pending)
+                Self.transcriptCache[transcriptPath] = (st, parsed)
                 Self.transcriptCacheLock.unlock()
             }
-            if pending { return true }
+            result.pendingInteraction = parsed.pendingInteraction
+            let isFresh = (nowSec - st.mtime.timeIntervalSince1970) <= 3600
+            result.hasActiveBackgroundTask = hostAlive && isFresh && parsed.hasActiveBackgroundTask
         }
 
-        // 最新一份 *.metadata.json 声明 RequestFeedback 且晚于最后一次用户输入
-        guard let files = try? FileManager.default.contentsOfDirectory(atPath: cidBrainDir) else { return false }
-        var newest: (path: String, stat: FileLockProbe.StatInfo)?
-        for fn in files where fn.hasSuffix(".metadata.json") {
-            let metaPath = (cidBrainDir as NSString).appendingPathComponent(fn)
-            guard let st = FileLockProbe.statInfo(metaPath) else { continue }
-            if newest == nil || st.mtimeNs > newest!.stat.mtimeNs {
-                newest = (metaPath, st)
+        if !result.pendingInteraction {
+            // 最新一份 *.metadata.json 声明 RequestFeedback 且晚于最后一次用户输入
+            if let files = try? FileManager.default.contentsOfDirectory(atPath: cidBrainDir) {
+                var newest: (path: String, stat: FileLockProbe.StatInfo)?
+                for fn in files where fn.hasSuffix(".metadata.json") {
+                    let metaPath = (cidBrainDir as NSString).appendingPathComponent(fn)
+                    guard let st = FileLockProbe.statInfo(metaPath) else { continue }
+                    if newest == nil || st.mtimeNs > newest!.stat.mtimeNs {
+                        newest = (metaPath, st)
+                    }
+                }
+                if let newest, newest.stat.mtime.timeIntervalSince1970 > lastUserInputSec,
+                   let content = try? String(contentsOfFile: newest.path, encoding: .utf8),
+                   content.range(of: #""[Rr]equestFeedback"\s*:\s*true"#, options: .regularExpression) != nil {
+                    result.pendingInteraction = true
+                }
             }
         }
-        guard let newest, newest.stat.mtime.timeIntervalSince1970 > lastUserInputSec,
-              let content = try? String(contentsOfFile: newest.path, encoding: .utf8) else {
-            return false
-        }
-        return content.range(of: #""[Rr]equestFeedback"\s*:\s*true"#, options: .regularExpression) != nil
+        return result
     }
 
-    private func parseTranscriptPending(path: String) -> Bool {
-        guard let text = FileLockProbe.readTail(path: path, maxBytes: 16_384) else { return false }
+    private static let bgTaskMarker = "Tool is running as a background task with task id:"
+
+    private func parseTranscriptTail(path: String) -> TranscriptTailParsed {
+        guard let text = FileLockProbe.readTail(path: path, maxBytes: 32_768) else {
+            return TranscriptTailParsed()
+        }
         enum Pending { case none, ask, feedback }
         var pending = Pending.none
+        var activeBgTaskIds = Set<String>()
+        var lastCallHadDaemon = false
+
         for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
             guard let lineData = line.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
@@ -437,25 +491,81 @@ struct AntigravityProvider: Sendable {
             let source = obj["source"] as? String ?? ""
             let type = obj["type"] as? String ?? ""
             let role = obj["role"] as? String ?? ""
+            let status = obj["status"] as? String ?? ""
+            let content = obj["content"] as? String ?? ""
+
             if source == "USER_EXPLICIT" || type == "USER_INPUT" || role == "user" {
                 pending = .none
                 continue
             }
+
+            if type == "GENERIC" {
+                if status == "RUNNING", let markerRange = content.range(of: Self.bgTaskMarker) {
+                    if !lastCallHadDaemon {
+                        let after = content[markerRange.upperBound...]
+                            .trimmingCharacters(in: .whitespaces)
+                        if let taskId = after.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).first,
+                           !taskId.isEmpty {
+                            activeBgTaskIds.insert(String(taskId))
+                        }
+                    }
+                } else if !activeBgTaskIds.isEmpty, !content.isEmpty {
+                    for tid in Array(activeBgTaskIds) where content.contains(tid) {
+                        if content.contains("Killed task")
+                            || content.contains("is not running")
+                            || content.contains("Status: DONE")
+                            || content.contains("Status: FAILED")
+                            || content.contains("Status: KILLED")
+                            || content.contains("Cancelled") {
+                            activeBgTaskIds.remove(tid)
+                        }
+                    }
+                }
+                continue
+            }
+
+            if type == "SYSTEM_MESSAGE" {
+                if !activeBgTaskIds.isEmpty, !content.isEmpty {
+                    for tid in Array(activeBgTaskIds) where content.contains(tid) {
+                        if !content.contains("is still running") {
+                            activeBgTaskIds.remove(tid)
+                        }
+                    }
+                }
+                continue
+            }
+
             guard type == "PLANNER_RESPONSE" || obj["tool_calls"] != nil else { continue }
             let calls = (obj["tool_calls"] as? [[String: Any]]) ?? []
             var triggered = Pending.none
+            var hasDaemonCall = false
+
             for call in calls {
                 let name = call["name"] as? String ?? ""
+                let args = call["args"] as? [String: Any]
+                if let isDaemonVal = args?["IsDaemon"] {
+                    let s = String(describing: isDaemonVal).trimmingCharacters(in: CharacterSet(charactersIn: "\" ")).lowercased()
+                    if s == "true" || s == "1" {
+                        hasDaemonCall = true
+                    }
+                }
+                if name == "manage_task", let args {
+                    let act = String(describing: args["Action"] ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "\" ")).lowercased()
+                    if act == "kill", let rawTid = args["TaskId"] {
+                        let tid = String(describing: rawTid).trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+                        activeBgTaskIds.remove(tid)
+                    }
+                }
                 if name == "ask_question" {
                     triggered = .ask
-                    break
                 }
-                if let args = call["args"] as? [String: Any],
-                   let metaStr = args["ArtifactMetadata"] as? String,
+                if let metaStr = args?["ArtifactMetadata"] as? String,
                    metaStr.range(of: #""RequestFeedback"\s*:\s*true"#, options: .regularExpression) != nil {
                     triggered = .feedback
                 }
             }
+            lastCallHadDaemon = hasDaemonCall
+
             if triggered != .none {
                 pending = triggered
             } else if pending == .ask {
@@ -466,7 +576,10 @@ struct AntigravityProvider: Sendable {
                 pending = .none
             }
         }
-        return pending != .none
+        return TranscriptTailParsed(
+            pendingInteraction: pending != .none,
+            hasActiveBackgroundTask: !activeBgTaskIds.isEmpty
+        )
     }
 
     private struct AnnotationInfo {

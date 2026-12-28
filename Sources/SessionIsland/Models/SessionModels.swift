@@ -88,10 +88,10 @@ enum SessionPhase: String, Codable, CaseIterable {
 
     var badgeColor: Color {
         switch self {
-        case .running: return Color(red: 0.22, green: 0.83, blue: 0.55)
-        case .waitingInput: return Color(red: 1.0, green: 0.72, blue: 0.20)
-        case .completedUnread: return Color(red: 0.35, green: 0.68, blue: 1.0)
-        case .idleRead: return Color.gray
+        case .running: return NDColor.success
+        case .waitingInput: return NDColor.accent
+        case .completedUnread: return NDColor.interactive
+        case .idleRead: return NDColor.textDisabled
         }
     }
 
@@ -161,8 +161,52 @@ struct SessionItem: Identifiable, Equatable, Codable {
     var explain: String? = nil
     /// 纯 CLI 会话的宿主进程 pid（P1-4 沿 ppid 链找终端/IDE 激活）
     var hostPid: Int32? = nil
+    /// 父会话的 SessionItem.key（如 Claude 派发给 Antigravity 时指向对应的 claude:local_xxx）
+    var parentKey: String? = nil
+    /// 同一会话的别名 ID（如 Claude 桌面会话的 cliSessionId），用于跨端派发关联匹配
+    var aliasIds: [String]? = nil
+    /// 可选状态文案覆盖（如「后台进行中」「可能卡住」），为空时回退到 `phase.displayName`
+    var statusLabelOverride: String? = nil
 
     var id: String { key }
+
+    var effectiveStatusLabel: String {
+        if let override = statusLabelOverride, !override.isEmpty {
+            return override
+        }
+        return phase.displayName
+    }
+
+    func markedLocallyRead() -> SessionItem {
+        let baseExplain = (explain?.isEmpty == false) ? explain! : "completedUnread"
+        return SessionItem(
+            key: key,
+            rawId: rawId,
+            provider: provider,
+            title: title,
+            subtitle: subtitle,
+            phase: .idleRead,
+            updatedAt: updatedAt,
+            lastUsedAt: lastUsedAt,
+            lastUserInputAt: lastUserInputAt,
+            workspacePath: workspacePath,
+            projectId: projectId,
+            hostId: hostId,
+            stepCount: stepCount,
+            subagentCount: subagentCount,
+            isCurrentlyFocusedInClient: isCurrentlyFocusedInClient,
+            isAutomation: isAutomation,
+            isMarkedUnread: false,
+            deepLinkURL: deepLinkURL,
+            filterPageURL: filterPageURL,
+            fallbackWebURL: fallbackWebURL,
+            explain: "\(baseExplain); dismissed locally",
+            hostPid: hostPid,
+            parentKey: parentKey,
+            aliasIds: aliasIds,
+            statusLabelOverride: nil
+        )
+    }
 
     var workspaceName: String? {
         guard let path = workspacePath, !path.isEmpty else { return nil }
@@ -188,6 +232,178 @@ struct SessionItem: Identifiable, Equatable, Codable {
         } else {
             return "\(Int(interval / 86400))d 前"
         }
+    }
+}
+
+struct SessionTreeNode: Identifiable, Equatable {
+    let item: SessionItem
+    let depth: Int
+    let isLastChild: Bool
+    let childCount: Int
+    let activeChildCount: Int
+    let isCollapsed: Bool
+    let isContextParent: Bool
+
+    var id: String { item.key }
+}
+
+enum SessionTreeBuilder {
+    /// 将展示列表按 `parentKey` 归组为扁平化的树节点序列（父节点在前、子节点紧随其后）。
+    /// - `contextPool`: 包含空闲会话的完整池，用于当子任务活跃而父会话空闲时把父会话作为上下文树根带出。
+    /// - `enableHierarchy`: 单平台筛选时传 `false` 自动退回平铺，避免跨平台父子断层。
+    static func build(
+        displayItems: [SessionItem],
+        contextPool: [SessionItem],
+        enableHierarchy: Bool,
+        sortByLastUsed: Bool,
+        expandedParentKeys: Set<String> = []
+    ) -> [SessionTreeNode] {
+        guard !displayItems.isEmpty else { return [] }
+        if !enableHierarchy {
+            return displayItems.map {
+                SessionTreeNode(
+                    item: $0,
+                    depth: 0,
+                    isLastChild: true,
+                    childCount: 0,
+                    activeChildCount: 0,
+                    isCollapsed: false,
+                    isContextParent: false
+                )
+            }
+        }
+
+        let displayByKey = Dictionary(uniqueKeysWithValues: displayItems.map { ($0.key, $0) })
+        let contextByKey = Dictionary(uniqueKeysWithValues: contextPool.map { ($0.key, $0) })
+
+        // 1. 识别有效父子关系（防自环、防二级循环）
+        var childrenByParent: [String: [SessionItem]] = [:]
+        var attachedChildKeys = Set<String>()
+        var contextParentItems: [String: SessionItem] = [:]
+
+        for item in displayItems {
+            guard let pKey = item.parentKey, pKey != item.key else { continue }
+            if let parentInDisplay = displayByKey[pKey] {
+                // 避免 A <-> B 互为父子
+                if parentInDisplay.parentKey == item.key { continue }
+                childrenByParent[pKey, default: []].append(item)
+                attachedChildKeys.insert(item.key)
+            } else if let parentInContext = contextByKey[pKey] {
+                if parentInContext.parentKey == item.key { continue }
+                childrenByParent[pKey, default: []].append(item)
+                attachedChildKeys.insert(item.key)
+                contextParentItems[pKey] = parentInContext
+            }
+        }
+
+        // 若完全没有父子关系，保持原始顺序零改动
+        guard !attachedChildKeys.isEmpty else {
+            return displayItems.map {
+                SessionTreeNode(
+                    item: $0,
+                    depth: 0,
+                    isLastChild: true,
+                    childCount: 0,
+                    activeChildCount: 0,
+                    isCollapsed: false,
+                    isContextParent: false
+                )
+            }
+        }
+
+        // 2. 组装顶层根（原有非子节点 + 被带出的上下文父节点）
+        struct RootGroup {
+            let root: SessionItem
+            let isContextParent: Bool
+            let children: [SessionItem]
+            let bestPriority: Int
+            let latestTime: Date
+        }
+
+        var rootItems: [(item: SessionItem, isContext: Bool)] = []
+        var seenRoots = Set<String>()
+        for item in displayItems where !attachedChildKeys.contains(item.key) {
+            seenRoots.insert(item.key)
+            rootItems.append((item, false))
+        }
+        for (pKey, parentItem) in contextParentItems where !seenRoots.contains(pKey) {
+            seenRoots.insert(pKey)
+            rootItems.append((parentItem, true))
+        }
+
+        func sortItems(_ list: [SessionItem]) -> [SessionItem] {
+            list.sorted { lhs, rhs in
+                if sortByLastUsed {
+                    return lhs.lastUsedAt > rhs.lastUsedAt
+                }
+                if lhs.phase.sortPriority != rhs.phase.sortPriority {
+                    return lhs.phase.sortPriority < rhs.phase.sortPriority
+                }
+                return lhs.updatedAt > rhs.updatedAt
+            }
+        }
+
+        let groups: [RootGroup] = rootItems.map { entry in
+            let sortedChildren = sortItems(childrenByParent[entry.item.key] ?? [])
+            let members = [entry.item] + sortedChildren
+            let bestPriority = members.map(\.phase.sortPriority).min() ?? entry.item.phase.sortPriority
+            let latestTime: Date
+            if sortByLastUsed {
+                latestTime = members.map(\.lastUsedAt).max() ?? entry.item.lastUsedAt
+            } else {
+                latestTime = members.map(\.updatedAt).max() ?? entry.item.updatedAt
+            }
+            return RootGroup(
+                root: entry.item,
+                isContextParent: entry.isContext,
+                children: sortedChildren,
+                bestPriority: bestPriority,
+                latestTime: latestTime
+            )
+        }.sorted { lhs, rhs in
+            if sortByLastUsed {
+                return lhs.latestTime > rhs.latestTime
+            }
+            if lhs.bestPriority != rhs.bestPriority {
+                return lhs.bestPriority < rhs.bestPriority
+            }
+            return lhs.latestTime > rhs.latestTime
+        }
+
+        // 3. 展平为渲染节点列表（子任务默认收起，仅在 expandedParentKeys 中显式展开）
+        var nodes: [SessionTreeNode] = []
+        for g in groups {
+            let collapsed = !g.children.isEmpty && !expandedParentKeys.contains(g.root.key)
+            let activeChildCount = g.children.filter { $0.phase == .running || $0.phase == .waitingInput }.count
+            nodes.append(
+                SessionTreeNode(
+                    item: g.root,
+                    depth: 0,
+                    isLastChild: true,
+                    childCount: g.children.count,
+                    activeChildCount: activeChildCount,
+                    isCollapsed: collapsed,
+                    isContextParent: g.isContextParent
+                )
+            )
+            if !collapsed {
+                let total = g.children.count
+                for (idx, child) in g.children.enumerated() {
+                    nodes.append(
+                        SessionTreeNode(
+                            item: child,
+                            depth: 1,
+                            isLastChild: idx == total - 1,
+                            childCount: 0,
+                            activeChildCount: 0,
+                            isCollapsed: false,
+                            isContextParent: false
+                        )
+                    )
+                }
+            }
+        }
+        return nodes
     }
 }
 

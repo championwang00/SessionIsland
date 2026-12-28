@@ -39,9 +39,11 @@ public enum SessionIslandEntry {
         print("SessionIsland --dump-sessions --explain (\(items.count) items)")
         for it in items {
             let p = it.provider.rawValue.padding(toLength: 11, withPad: " ", startingAt: 0)
-            let ph = it.phase.rawValue.padding(toLength: 15, withPad: " ", startingAt: 0)
+            let phaseLabel = it.statusLabelOverride.map { "\(it.phase.rawValue)(\($0))" } ?? it.phase.rawValue
+            let ph = phaseLabel.padding(toLength: 22, withPad: " ", startingAt: 0)
+            let parentTag = it.parentKey.map { " [parent:\($0)]" } ?? ""
             let exp = it.explain ?? "<none>"
-            print("[\(p)] \(ph) \(it.rawId) | \(it.title.prefix(36)) | explain: \(exp)")
+            print("[\(p)] \(ph) \(it.rawId) | \(it.title.prefix(36))\(parentTag) | explain: \(exp)")
         }
     }
 }
