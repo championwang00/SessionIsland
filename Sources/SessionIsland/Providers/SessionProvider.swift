@@ -25,6 +25,12 @@ protocol SessionProvider: Sendable {
     var kind: SessionProviderKind { get }
     var watchRoots: [String] { get }
     func collect(context: ProviderCollectContext) async -> ProviderResult
+    /// 当 `includeIdleHistory == false` 时，为活跃跨端子任务按 ID 补齐处于空闲态的父会话上下文节点
+    func loadContextParentItems(forIds targetIds: Set<String>) -> [SessionItem]
+}
+
+extension SessionProvider {
+    func loadContextParentItems(forIds targetIds: Set<String>) -> [SessionItem] { [] }
 }
 
 // MARK: - 五端 Provider 协议适配

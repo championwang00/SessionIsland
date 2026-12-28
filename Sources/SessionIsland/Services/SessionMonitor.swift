@@ -123,28 +123,55 @@ struct SessionCollector: Sendable {
         return (finalizeCollectedItems(all), diags)
     }
 
-    /// 绑定派发父子关系，并补齐因 `includeIdleHistory == false` 未返回但被子任务引用的 Claude 主会话上下文节点
-    func finalizeCollectedItems(_ rawItems: [SessionItem]) -> [SessionItem] {
-        let linked = DispatchLinkResolver.shared.applyParentLinks(to: rawItems)
-        let presentKeys = Set(linked.map(\.key))
-        var missingClaudeIds = Set<String>()
-        for item in linked {
-            guard let pKey = item.parentKey, pKey.hasPrefix("claude:"), !presentKeys.contains(pKey) else {
-                continue
+    /// 绑定跨端派发父子关系，并按统一协议为任意 Provider 补齐缺失的空闲上下文父节点（支持多级父子链）
+    func finalizeCollectedItems(_ rawItems: [SessionItem], resolver: DispatchLinkResolver = .shared) -> [SessionItem] {
+        var result = resolver.applyParentLinks(to: rawItems)
+        let providerByKind: [SessionProviderKind: any SessionProvider] = Dictionary(
+            uniqueKeysWithValues: providers.map { ($0.kind, $0) }
+        )
+        var presentKeys = Set(result.map(\.key))
+        var queriedTokens = Set<String>()
+
+        // 最多补齐 3 层祖先（如 Claude -> GPT -> Antigravity），避免循环
+        for _ in 0..<3 {
+            var missingIdsByProvider: [SessionProviderKind: Set<String>] = [:]
+            for item in result {
+                guard let pKey = item.parentKey, !presentKeys.contains(pKey) else { continue }
+                guard let (prov, rawId) = Self.parseParentKey(pKey) else { continue }
+                let token = "\(prov.rawValue)::\(rawId)"
+                guard queriedTokens.insert(token).inserted else { continue }
+                missingIdsByProvider[prov, default: []].insert(rawId)
             }
-            let id = String(pKey.dropFirst("claude:".count))
-            if !id.isEmpty && !id.hasPrefix("cowork:") {
-                missingClaudeIds.insert(id)
+            guard !missingIdsByProvider.isEmpty else { break }
+
+            var newlyAdded: [SessionItem] = []
+            for (prov, ids) in missingIdsByProvider {
+                guard let provider = providerByKind[prov] else { continue }
+                let parents = provider.loadContextParentItems(forIds: ids)
+                for p in parents where !presentKeys.contains(p.key) {
+                    presentKeys.insert(p.key)
+                    newlyAdded.append(p)
+                }
             }
-        }
-        guard !missingClaudeIds.isEmpty else { return linked }
-        let extraParents = claudeProvider.loadContextParentItems(forIds: missingClaudeIds)
-        guard !extraParents.isEmpty else { return linked }
-        var result = linked
-        for parent in extraParents where !presentKeys.contains(parent.key) {
-            result.append(parent)
+            guard !newlyAdded.isEmpty else { break }
+            result.append(contentsOf: newlyAdded)
+            // 对新补齐的父节点再应用一次派发关系，以便发现其自身的父节点（多级链）
+            result = resolver.applyParentLinks(to: result)
+            presentKeys = Set(result.map(\.key))
         }
         return result
+    }
+
+    private static func parseParentKey(_ parentKey: String) -> (SessionProviderKind, String)? {
+        guard let colonIdx = parentKey.firstIndex(of: ":") else { return nil }
+        let prefix = String(parentKey[..<colonIdx])
+        var rest = String(parentKey[parentKey.index(after: colonIdx)...])
+        guard let prov = SessionProviderKind(rawValue: prefix), !rest.isEmpty else { return nil }
+        if prov == .claude && rest.hasPrefix("cowork:") { return nil }
+        if prov == .gpt && rest.hasPrefix("exec:") {
+            rest = String(rest.dropFirst("exec:".count))
+        }
+        return rest.isEmpty ? nil : (prov, rest)
     }
 
     /// 单 Provider 超时保护（非阻塞竞速：超时即返回 items=nil + degradedReason，外层复用上一帧）

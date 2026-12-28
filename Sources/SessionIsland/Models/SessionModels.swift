@@ -276,24 +276,48 @@ enum SessionTreeBuilder {
         let displayByKey = Dictionary(uniqueKeysWithValues: displayItems.map { ($0.key, $0) })
         let contextByKey = Dictionary(uniqueKeysWithValues: contextPool.map { ($0.key, $0) })
 
-        // 1. 识别有效父子关系（防自环、防二级循环）
+        func lookupItem(_ key: String) -> SessionItem? {
+            displayByKey[key] ?? contextByKey[key]
+        }
+
+        // 1. 递归识别有效多级父子关系（防自环与任意长度环，最多 4 层）
         var childrenByParent: [String: [SessionItem]] = [:]
         var attachedChildKeys = Set<String>()
         var contextParentItems: [String: SessionItem] = [:]
+        var linkedEdges = Set<String>()
+
+        func createsCycle(childKey: String, parentKey: String) -> Bool {
+            var cur: String? = parentKey
+            var steps = 0
+            while let k = cur, steps < 8 {
+                if k == childKey { return true }
+                cur = lookupItem(k)?.parentKey
+                steps += 1
+            }
+            return false
+        }
+
+        func attachChain(for item: SessionItem) {
+            var current = item
+            var hops = 0
+            while hops < 4, let pKey = current.parentKey, pKey != current.key {
+                guard let parent = lookupItem(pKey) else { break }
+                if createsCycle(childKey: current.key, parentKey: pKey) { break }
+                let edge = "\(pKey)->\(current.key)"
+                if linkedEdges.insert(edge).inserted {
+                    childrenByParent[pKey, default: []].append(current)
+                    attachedChildKeys.insert(current.key)
+                }
+                if displayByKey[pKey] == nil {
+                    contextParentItems[pKey] = parent
+                }
+                current = parent
+                hops += 1
+            }
+        }
 
         for item in displayItems {
-            guard let pKey = item.parentKey, pKey != item.key else { continue }
-            if let parentInDisplay = displayByKey[pKey] {
-                // 避免 A <-> B 互为父子
-                if parentInDisplay.parentKey == item.key { continue }
-                childrenByParent[pKey, default: []].append(item)
-                attachedChildKeys.insert(item.key)
-            } else if let parentInContext = contextByKey[pKey] {
-                if parentInContext.parentKey == item.key { continue }
-                childrenByParent[pKey, default: []].append(item)
-                attachedChildKeys.insert(item.key)
-                contextParentItems[pKey] = parentInContext
-            }
+            attachChain(for: item)
         }
 
         // 若完全没有父子关系，保持原始顺序零改动
@@ -311,11 +335,10 @@ enum SessionTreeBuilder {
             }
         }
 
-        // 2. 组装顶层根（原有非子节点 + 被带出的上下文父节点）
+        // 2. 组装顶层根（原有非子节点 + 被带出且自身无父节点的上下文根节点）
         struct RootGroup {
             let root: SessionItem
             let isContextParent: Bool
-            let children: [SessionItem]
             let bestPriority: Int
             let latestTime: Date
         }
@@ -326,7 +349,7 @@ enum SessionTreeBuilder {
             seenRoots.insert(item.key)
             rootItems.append((item, false))
         }
-        for (pKey, parentItem) in contextParentItems where !seenRoots.contains(pKey) {
+        for (pKey, parentItem) in contextParentItems where !attachedChildKeys.contains(pKey) && !seenRoots.contains(pKey) {
             seenRoots.insert(pKey)
             rootItems.append((parentItem, true))
         }
@@ -343,9 +366,18 @@ enum SessionTreeBuilder {
             }
         }
 
+        func collectSubtreeItems(from root: SessionItem, visited: inout Set<String>) -> [SessionItem] {
+            guard visited.insert(root.key).inserted else { return [] }
+            var acc = [root]
+            for child in childrenByParent[root.key] ?? [] {
+                acc.append(contentsOf: collectSubtreeItems(from: child, visited: &visited))
+            }
+            return acc
+        }
+
         let groups: [RootGroup] = rootItems.map { entry in
-            let sortedChildren = sortItems(childrenByParent[entry.item.key] ?? [])
-            let members = [entry.item] + sortedChildren
+            var visited = Set<String>()
+            let members = collectSubtreeItems(from: entry.item, visited: &visited)
             let bestPriority = members.map(\.phase.sortPriority).min() ?? entry.item.phase.sortPriority
             let latestTime: Date
             if sortByLastUsed {
@@ -356,7 +388,6 @@ enum SessionTreeBuilder {
             return RootGroup(
                 root: entry.item,
                 isContextParent: entry.isContext,
-                children: sortedChildren,
                 bestPriority: bestPriority,
                 latestTime: latestTime
             )
@@ -370,38 +401,44 @@ enum SessionTreeBuilder {
             return lhs.latestTime > rhs.latestTime
         }
 
-        // 3. 展平为渲染节点列表（子任务默认收起，仅在 expandedParentKeys 中显式展开）
+        // 3. 递归展平为渲染节点列表（每层子任务默认收起，仅在 expandedParentKeys 中显式展开）
         var nodes: [SessionTreeNode] = []
-        for g in groups {
-            let collapsed = !g.children.isEmpty && !expandedParentKeys.contains(g.root.key)
-            let activeChildCount = g.children.filter { $0.phase == .running || $0.phase == .waitingInput }.count
+        var emitted = Set<String>()
+
+        func appendNode(_ item: SessionItem, depth: Int, isLastChild: Bool, isContextParent: Bool) {
+            guard depth <= 4, emitted.insert(item.key).inserted else { return }
+            let sortedChildren = sortItems(childrenByParent[item.key] ?? [])
+            let collapsed = !sortedChildren.isEmpty && !expandedParentKeys.contains(item.key)
+            var visited = Set<String>([item.key])
+            let descendants = sortedChildren.flatMap { collectSubtreeItems(from: $0, visited: &visited) }
+            let activeChildCount = descendants.filter { $0.phase == .running || $0.phase == .waitingInput }.count
             nodes.append(
                 SessionTreeNode(
-                    item: g.root,
-                    depth: 0,
-                    isLastChild: true,
-                    childCount: g.children.count,
+                    item: item,
+                    depth: depth,
+                    isLastChild: isLastChild,
+                    childCount: sortedChildren.count,
                     activeChildCount: activeChildCount,
                     isCollapsed: collapsed,
-                    isContextParent: g.isContextParent
+                    isContextParent: isContextParent
                 )
             )
             if !collapsed {
-                let total = g.children.count
-                for (idx, child) in g.children.enumerated() {
-                    nodes.append(
-                        SessionTreeNode(
-                            item: child,
-                            depth: 1,
-                            isLastChild: idx == total - 1,
-                            childCount: 0,
-                            activeChildCount: 0,
-                            isCollapsed: false,
-                            isContextParent: false
-                        )
+                let total = sortedChildren.count
+                for (idx, child) in sortedChildren.enumerated() {
+                    let childIsContext = (displayByKey[child.key] == nil)
+                    appendNode(
+                        child,
+                        depth: depth + 1,
+                        isLastChild: idx == total - 1,
+                        isContextParent: childIsContext
                     )
                 }
             }
+        }
+
+        for g in groups {
+            appendNode(g.root, depth: 0, isLastChild: true, isContextParent: g.isContextParent)
         }
         return nodes
     }

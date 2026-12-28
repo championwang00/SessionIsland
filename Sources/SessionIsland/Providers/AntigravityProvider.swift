@@ -244,6 +244,67 @@ struct AntigravityProvider: Sendable {
         return results
     }
 
+    /// 当 `includeIdleHistory == false` 时，为活跃子任务补齐处于空闲态的 Antigravity 父会话上下文节点
+    func loadContextParentItems(forIds targetIds: Set<String>) -> [SessionItem] {
+        guard !targetIds.isEmpty, FileManager.default.fileExists(atPath: dbPath) else { return [] }
+        let safeIds = targetIds.filter {
+            $0.range(of: #"^[A-Za-z0-9_-]{4,128}$"#, options: .regularExpression) != nil
+        }
+        guard !safeIds.isEmpty else { return [] }
+        let inClause = safeIds.map { "'\($0)'" }.joined(separator: ",")
+        let sql = """
+        SELECT conversation_id, title, preview, step_count, last_modified_time,
+               workspace_uris, project_id, last_user_input_time
+        FROM conversation_summaries
+        WHERE killed = 0 AND conversation_id IN (\(inClause));
+        """
+        var items: [SessionItem] = []
+        for row in SQLiteReader.query(path: dbPath, sql: sql) {
+            guard let cid = row["conversation_id"]?.stringValue, !cid.isEmpty else { continue }
+            let annotation = parseAnnotation(conversationId: cid)
+            if annotation.archived { continue }
+            let annTitle = annotation.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let dbTitle = row["title"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let preview = TextSanitizer.cleanPreview(row["preview"]?.stringValue)
+            let title = !annTitle.isEmpty ? annTitle : (!dbTitle.isEmpty ? dbTitle : (preview.isEmpty ? "Anti-gravity 任务" : preview))
+            let workspacePath = parseFirstWorkspacePath(row["workspace_uris"]?.stringValue)
+            let rawProjectId = row["project_id"]?.stringValue
+            let projectId = (rawProjectId?.isEmpty == true || rawProjectId == "outside-of-project") ? nil : rawProjectId
+            let lastModified = DateParser.parseTimestamp(row["last_modified_time"]?.stringValue) ?? Date()
+            let lastUserInput = DateParser.parseTimestamp(row["last_user_input_time"]?.stringValue)
+            let lastUsedSec = max(lastModified.timeIntervalSince1970, annotation.lastViewSeconds, lastUserInput?.timeIntervalSince1970 ?? 0)
+            let encodedProj = projectId?.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+            let filterURL = encodedProj.isEmpty ? "antigravity://open" : "antigravity://open?project=\(encodedProj)"
+            let wsName = workspacePath.map { URL(fileURLWithPath: $0).lastPathComponent }
+            items.append(
+                SessionItem(
+                    key: "antigravity:\(cid)",
+                    rawId: cid,
+                    provider: .antigravity,
+                    title: title,
+                    subtitle: wsName ?? "Anti-gravity 任务",
+                    phase: .idleRead,
+                    updatedAt: lastModified,
+                    lastUsedAt: Date(timeIntervalSince1970: lastUsedSec),
+                    lastUserInputAt: lastUserInput,
+                    workspacePath: workspacePath,
+                    projectId: projectId,
+                    hostId: nil,
+                    stepCount: row["step_count"]?.intValue,
+                    subagentCount: 0,
+                    isCurrentlyFocusedInClient: false,
+                    isAutomation: false,
+                    isMarkedUnread: false,
+                    deepLinkURL: nil,
+                    filterPageURL: filterURL,
+                    fallbackWebURL: nil,
+                    explain: "context parent for active child"
+                )
+            )
+        }
+        return items
+    }
+
     // MARK: - 实时窗口 AX 授权卡片检测（2.5s TTL 缓存，单窗最多扫 500 节点）
 
     private func scanLivePermissionWindows(parentBySubId: [String: String]) -> Set<String> {

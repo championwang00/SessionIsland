@@ -1593,4 +1593,138 @@ final class SessionIslandTests: XCTestCase {
             .none
         )
     }
+
+    func testUnifiedCrossProviderDispatchLinksAndMultiLevelTree() throws {
+        let nowSec = Date().timeIntervalSince1970
+        let claudeCliId = "11111111-1111-4111-8111-111111111111"
+        let gptParentId = "22222222-2222-4222-8222-222222222222"
+        let agyChildId = "33333333-3333-4333-8333-333333333333"
+        let agyParentId = "44444444-4444-4444-8444-444444444444"
+        let gptChildId = "55555555-5555-4555-8555-555555555555"
+
+        // 1. Claude -> GPT (codex exec resume)
+        _ = try writeText(".claude/projects/-tmp-demo/\(claudeCliId).jsonl", """
+        {"type":"assistant","content":"codex exec resume \(gptParentId) -m gpt-6.3"}
+        """)
+        // 2. GPT -> Antigravity (Codex rollout 日志里调用 anti-dispatch.sh / Created conversation)
+        _ = try writeText(".codex/sessions/2026/12/28/rollout-2026-12-28T23-00-00-\(gptParentId).jsonl", """
+        {"type":"event_msg","payload":{"text":"anti-dispatch.sh send \(agyChildId) 请修复 UI"}}
+        """)
+        // 3. Antigravity -> GPT (Antigravity transcript 日志里调用 codex exec resume)
+        _ = try writeText(".gemini/antigravity/brain/\(agyParentId)/.system_generated/logs/transcript.jsonl", """
+        {"type":"assistant","text":"codex exec resume \(gptChildId) --skip-git-repo-check"}
+        """)
+
+        // 4. 准备 SQLite 供 CodexGPTProvider / AntigravityProvider 的 loadContextParentItems 补齐空闲父节点
+        _ = try execSQL(".codex/state_5.sqlite", [
+            "CREATE TABLE threads (id TEXT, rollout_path TEXT, updated_at REAL, source TEXT, cwd TEXT, title TEXT, preview TEXT, archived INTEGER, attached_thread_parent_id TEXT);",
+            "INSERT INTO threads VALUES ('\(gptParentId)', '', \(nowSec), 'local', '/tmp/proj', 'GPT 主控会话', '', 0, NULL);"
+        ])
+        _ = try execSQL(".codex/sqlite/codex.db", [
+            "CREATE TABLE local_thread_catalog (host_id TEXT, thread_id TEXT, display_title TEXT, cwd TEXT, conversation_origin TEXT, chatgpt_async_status INTEGER, source_updated_at REAL, missing_candidate INTEGER, thread_source TEXT);",
+            "CREATE TABLE local_thread_catalog_hosts (host_id TEXT, host_kind TEXT);"
+        ])
+        _ = try execSQL(".gemini/antigravity/conversation_summaries.db", [
+            "CREATE TABLE conversation_summaries (conversation_id TEXT, parent_conversation_id TEXT, title TEXT, preview TEXT, step_count INTEGER, last_modified_time TEXT, workspace_uris TEXT, status TEXT, project_id TEXT, not_fully_idle INTEGER, last_user_input_time TEXT, killed INTEGER, nesting_depth INTEGER);",
+            "INSERT INTO conversation_summaries VALUES ('\(agyParentId)', NULL, 'AGY 主控会话', '', 3, '2026-12-28T15:00:00Z', '[\"file:///tmp/proj\"]', 'CASCADE_RUN_STATUS_IDLE', 'proj-1', 0, NULL, 0, 0);"
+        ])
+
+        let resolver = DispatchLinkResolver(homeDirectory: tempHome.path, snapshotTTL: 0)
+        let links = resolver.resolveAllLinks(forceRefresh: true)
+        XCTAssertEqual(links["gpt:\(gptParentId)"]?.provider, .claude)
+        XCTAssertEqual(links["gpt:\(gptParentId)"]?.parentId, claudeCliId)
+        XCTAssertEqual(links["antigravity:\(agyChildId)"]?.provider, .gpt)
+        XCTAssertEqual(links["antigravity:\(agyChildId)"]?.parentId, gptParentId)
+        XCTAssertEqual(links["gpt:\(gptChildId)"]?.provider, .antigravity)
+        XCTAssertEqual(links["gpt:\(gptChildId)"]?.parentId, agyParentId)
+
+        // 验证 CodexGPTProvider 与 AntigravityProvider 均支持空闲父节点上下文补齐
+        let codexProvider = CodexGPTProvider(homeDirectory: tempHome.path, assumeHostAliveForTesting: true, enableLiveAX: false)
+        let gptParents = codexProvider.loadContextParentItems(forIds: [gptParentId])
+        XCTAssertEqual(gptParents.first?.key, "gpt:\(gptParentId)")
+        XCTAssertEqual(gptParents.first?.title, "GPT 主控会话")
+        XCTAssertEqual(gptParents.first?.deepLinkURL, "codex://threads/\(gptParentId)")
+
+        let agyProvider = AntigravityProvider(homeDirectory: tempHome.path, enableLiveAX: false, assumeHostAliveForTesting: true)
+        let agyParents = agyProvider.loadContextParentItems(forIds: [agyParentId])
+        XCTAssertEqual(agyParents.first?.key, "antigravity:\(agyParentId)")
+        XCTAssertEqual(agyParents.first?.title, "AGY 主控会话")
+
+        // 验证 Claude -> GPT -> Antigravity 三级树归组与逐层展开
+        let t0 = Date()
+        let claudeRoot = SessionItem(
+            key: "claude:local_root",
+            rawId: "local_root",
+            provider: .claude,
+            title: "Claude 总控",
+            subtitle: "proj",
+            phase: .idleRead,
+            updatedAt: t0,
+            lastUsedAt: t0,
+            lastUserInputAt: nil,
+            workspacePath: "/tmp/proj",
+            projectId: nil,
+            hostId: nil,
+            stepCount: nil,
+            subagentCount: 0,
+            isCurrentlyFocusedInClient: false,
+            isAutomation: false,
+            isMarkedUnread: false,
+            deepLinkURL: nil,
+            filterPageURL: nil,
+            fallbackWebURL: nil,
+            aliasIds: [claudeCliId]
+        )
+        let agyLeaf = SessionItem(
+            key: "antigravity:\(agyChildId)",
+            rawId: agyChildId,
+            provider: .antigravity,
+            title: "AGY 执行子任务",
+            subtitle: "proj",
+            phase: .running,
+            updatedAt: t0.addingTimeInterval(30),
+            lastUsedAt: t0.addingTimeInterval(30),
+            lastUserInputAt: nil,
+            workspacePath: "/tmp/proj",
+            projectId: nil,
+            hostId: nil,
+            stepCount: nil,
+            subagentCount: 0,
+            isCurrentlyFocusedInClient: false,
+            isAutomation: false,
+            isMarkedUnread: false,
+            deepLinkURL: nil,
+            filterPageURL: nil,
+            fallbackWebURL: nil
+        )
+        let gptMid = try XCTUnwrap(gptParents.first)
+        let linked = resolver.applyParentLinks(to: [claudeRoot, gptMid, agyLeaf], forceRefresh: true)
+        let linkedByKey = Dictionary(uniqueKeysWithValues: linked.map { ($0.key, $0) })
+        XCTAssertEqual(linkedByKey["gpt:\(gptParentId)"]?.parentKey, "claude:local_root")
+        XCTAssertEqual(linkedByKey["antigravity:\(agyChildId)"]?.parentKey, "gpt:\(gptParentId)")
+
+        let expandedAll = SessionTreeBuilder.build(
+            displayItems: [try XCTUnwrap(linkedByKey["antigravity:\(agyChildId)"])],
+            contextPool: linked,
+            enableHierarchy: true,
+            sortByLastUsed: false,
+            expandedParentKeys: ["claude:local_root", "gpt:\(gptParentId)"]
+        )
+        XCTAssertEqual(expandedAll.map(\.item.key), [
+            "claude:local_root",
+            "gpt:\(gptParentId)",
+            "antigravity:\(agyChildId)"
+        ])
+        XCTAssertEqual(expandedAll.map(\.depth), [0, 1, 2])
+        XCTAssertTrue(expandedAll[0].isContextParent)
+        XCTAssertTrue(expandedAll[1].isContextParent)
+        XCTAssertFalse(expandedAll[2].isContextParent)
+        XCTAssertEqual(expandedAll[0].activeChildCount, 1)
+        XCTAssertEqual(expandedAll[1].activeChildCount, 1)
+
+        // 验证 fallbackParentDeepLink 也支持 gpt:<uuid>
+        let gptFallback = SessionNavigator.fallbackParentDeepLink(for: "gpt:\(gptParentId)")
+        XCTAssertEqual(gptFallback?.url.absoluteString, "codex://threads/\(gptParentId)")
+        XCTAssertEqual(gptFallback?.bundleId, SessionProviderKind.gpt.bundleIdentifier)
+    }
 }

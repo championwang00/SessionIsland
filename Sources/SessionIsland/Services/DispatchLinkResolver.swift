@@ -1,9 +1,11 @@
 import Foundation
 
-/// 跨平台派发父子关系解析器（当前支持 Claude -> Antigravity，模型可扩展至任意跨端派发）：
-/// 1. 实时显式登记：`~/Library/Application Support/SessionIsland/dispatch-links.jsonl`（由 anti-dispatch.sh 追加）
-/// 2. 历史/兜底日志扫描：`~/.claude/projects/*/*.jsonl` 中高置信度的派发/监控/收尾命令参数与返回会话 ID
-/// 所有文件均通过 StatFileCache 按 (inode, size, mtime) 缓存，文件未变动时零磁盘读取。
+/// 统一跨平台派发父子关系解析器（任意 Provider 皆可为父，任意 Provider 皆可为子）：
+/// 1. 实时显式登记：`~/Library/Application Support/SessionIsland/dispatch-links.jsonl`（优先级最高）
+/// 2. 自动日志扫描（均走 StatFileCache 按 (inode, size, mtime) 缓存，文件未变动零磁盘读取）：
+///    - Claude：`~/.claude/projects/*/*.jsonl`
+///    - Codex / GPT：`~/.codex/sessions/**/rollout-*-<uuid>.jsonl`
+///    - Antigravity：`~/.gemini/antigravity/brain/<cid>/.system_generated/logs/transcript.jsonl`
 final class DispatchLinkResolver: @unchecked Sendable {
     static let shared = DispatchLinkResolver()
 
@@ -14,6 +16,11 @@ final class DispatchLinkResolver: @unchecked Sendable {
         let isExplicit: Bool
     }
 
+    struct DispatchedChild: Hashable, Sendable {
+        let provider: SessionProviderKind
+        let childId: String
+    }
+
     private struct ExplicitLinkRecord: Decodable {
         let parentProvider: String
         let parentId: String
@@ -22,14 +29,23 @@ final class DispatchLinkResolver: @unchecked Sendable {
         let createdAt: Double?
     }
 
+    private struct LogSourceFile {
+        let path: String
+        let parentProvider: SessionProviderKind
+        let parentId: String
+        let mtimeSec: TimeInterval
+    }
+
     private let homeDirectory: String
     private let linksFilePath: String
     private let claudeProjectsDir: String
-    private let maxRecentFiles: Int
+    private let codexSessionsDir: String
+    private let antigravityBrainDir: String
+    private let maxRecentFilesPerProvider: Int
     private let maxFileAgeSeconds: TimeInterval
 
     private let explicitCache = StatFileCache<[String: ParentRef]>(maxEntries: 8)
-    private let jsonlCache = StatFileCache<[String]>(maxEntries: 256)
+    private let jsonlCache = StatFileCache<[DispatchedChild]>(maxEntries: 512)
 
     private let lock = NSLock()
     private var cachedSnapshotAt: TimeInterval = 0
@@ -47,12 +63,16 @@ final class DispatchLinkResolver: @unchecked Sendable {
             .appendingPathComponent("Library/Application Support/SessionIsland/dispatch-links.jsonl")
         self.claudeProjectsDir = (homeDirectory as NSString)
             .appendingPathComponent(".claude/projects")
-        self.maxRecentFiles = maxRecentFiles
+        self.codexSessionsDir = (homeDirectory as NSString)
+            .appendingPathComponent(".codex/sessions")
+        self.antigravityBrainDir = (homeDirectory as NSString)
+            .appendingPathComponent(".gemini/antigravity/brain")
+        self.maxRecentFilesPerProvider = maxRecentFiles
         self.maxFileAgeSeconds = maxFileAgeSeconds
         self.snapshotTTL = snapshotTTL
     }
 
-    /// 返回 childKey（如 "antigravity:<uuid>"）-> ParentRef 的映射
+    /// 返回 childKey（如 "antigravity:<uuid>"、"gpt:<uuid>"、"claude:<id>"）-> ParentRef 的统一映射
     func resolveAllLinks(forceRefresh: Bool = false) -> [String: ParentRef] {
         let now = Date().timeIntervalSince1970
         if !forceRefresh && snapshotTTL > 0 {
@@ -67,8 +87,8 @@ final class DispatchLinkResolver: @unchecked Sendable {
 
         var merged: [String: ParentRef] = [:]
 
-        // 1. 扫描 Claude 项目转录日志（按 mtime 倒序，只看近期有派发痕迹的会话）
-        let inferred = scanClaudeProjectLogs(now: now)
+        // 1. 统一扫描所有支持端的会话转录日志（Claude / Codex GPT / Antigravity）
+        let inferred = scanAllProviderLogs(now: now)
         for (childKey, ref) in inferred {
             merged[childKey] = ref
         }
@@ -91,7 +111,7 @@ final class DispatchLinkResolver: @unchecked Sendable {
         return merged
     }
 
-    /// 返回当前已知派发过子任务的 Claude 父会话 ID 集合（含 cliSessionId 与 localSessionId）
+    /// 返回当前已知派发过子任务的某端父会话 ID 集合
     func knownParentIds(for provider: SessionProviderKind) -> Set<String> {
         let links = resolveAllLinks()
         var ids = Set<String>()
@@ -101,7 +121,7 @@ final class DispatchLinkResolver: @unchecked Sendable {
         return ids
     }
 
-    /// 将解析出的父子关系写回到采集结果中的 `parentKey` 字段
+    /// 将解析出的跨端父子关系写回到采集结果中的 `parentKey` 字段
     func applyParentLinks(to items: [SessionItem], forceRefresh: Bool = false) -> [SessionItem] {
         let links = resolveAllLinks(forceRefresh: forceRefresh)
         guard !links.isEmpty else { return items }
@@ -138,12 +158,31 @@ final class DispatchLinkResolver: @unchecked Sendable {
         return items.map { item in
             var copy = item
             guard copy.parentKey == nil else { return copy }
-            guard let ref = links[item.key] else { return copy }
-            let token = "\(ref.provider.rawValue)::\(ref.parentId)"
-            guard let parentCand = lookup[token], parentCand.key != item.key else {
-                return copy
+
+            var matchedRef = links[item.key]
+            if matchedRef == nil {
+                matchedRef = links["\(item.provider.rawValue):\(item.rawId)"]
             }
-            copy.parentKey = parentCand.key
+            if matchedRef == nil, let aliases = item.aliasIds {
+                for alias in aliases where !alias.isEmpty {
+                    if let ref = links["\(item.provider.rawValue):\(alias)"] {
+                        matchedRef = ref
+                        break
+                    }
+                }
+            }
+            guard let ref = matchedRef else { return copy }
+
+            let token = "\(ref.provider.rawValue)::\(ref.parentId)"
+            if let parentCand = lookup[token], parentCand.key != item.key {
+                copy.parentKey = parentCand.key
+            } else {
+                // 父会话可能因 includeIdleHistory == false 尚未出现在当前帧，先写入规范 parentKey 交由 SessionCollector 补齐上下文父节点
+                let canonicalParentKey = "\(ref.provider.rawValue):\(ref.parentId)"
+                if canonicalParentKey != item.key {
+                    copy.parentKey = canonicalParentKey
+                }
+            }
             return copy
         }
     }
@@ -178,51 +217,29 @@ final class DispatchLinkResolver: @unchecked Sendable {
         } ?? [:]
     }
 
-    // MARK: - 2. Claude .jsonl 转录日志扫描
+    // MARK: - 2. 统一多端转录日志扫描（Claude / Codex GPT / Antigravity）
 
-    private func scanClaudeProjectLogs(now: TimeInterval) -> [String: ParentRef] {
-        let fm = FileManager.default
-        guard let projFolders = try? fm.contentsOfDirectory(atPath: claudeProjectsDir) else {
-            return [:]
-        }
-
-        struct CandidateFile {
-            let path: String
-            let claudeSessionId: String
-            let mtimeSec: TimeInterval
-        }
-
-        var files: [CandidateFile] = []
+    private func scanAllProviderLogs(now: TimeInterval) -> [String: ParentRef] {
         let minMtime = now - maxFileAgeSeconds
-        for folder in projFolders where !folder.hasPrefix(".") {
-            let folderPath = (claudeProjectsDir as NSString).appendingPathComponent(folder)
-            guard let names = try? fm.contentsOfDirectory(atPath: folderPath) else { continue }
-            for fn in names where fn.hasSuffix(".jsonl") && !fn.hasPrefix(".") {
-                let fullPath = (folderPath as NSString).appendingPathComponent(fn)
-                guard let st = FileLockProbe.statInfo(fullPath) else { continue }
-                let mtimeSec = st.mtime.timeIntervalSince1970
-                guard mtimeSec >= minMtime else { continue }
-                files.append(CandidateFile(
-                    path: fullPath,
-                    claudeSessionId: String(fn.dropLast(6)),
-                    mtimeSec: mtimeSec
-                ))
-            }
-        }
-
-        files.sort { $0.mtimeSec > $1.mtimeSec }
-        let limited = files.prefix(maxRecentFiles)
+        var sources: [LogSourceFile] = []
+        sources.append(contentsOf: collectClaudeLogFiles(minMtime: minMtime))
+        sources.append(contentsOf: collectCodexRolloutFiles(minMtime: minMtime))
+        sources.append(contentsOf: collectAntigravityTranscriptFiles(minMtime: minMtime))
 
         var out: [String: ParentRef] = [:]
-        for cand in limited {
-            let childIds = extractDispatchedAntigravityIds(from: cand.path)
-            guard !childIds.isEmpty else { continue }
-            for cid in childIds {
-                let childKey = "\(SessionProviderKind.antigravity.rawValue):\(cid)"
+        for src in sources {
+            let children = extractDispatchedChildren(from: src.path)
+            guard !children.isEmpty else { continue }
+            for child in children {
+                // 排除自引用
+                if child.provider == src.parentProvider && child.childId.lowercased() == src.parentId.lowercased() {
+                    continue
+                }
+                let childKey = "\(child.provider.rawValue):\(child.childId)"
                 let ref = ParentRef(
-                    provider: .claude,
-                    parentId: cand.claudeSessionId,
-                    timestamp: cand.mtimeSec,
+                    provider: src.parentProvider,
+                    parentId: src.parentId,
+                    timestamp: src.mtimeSec,
                     isExplicit: false
                 )
                 if let prev = out[childKey], prev.timestamp >= ref.timestamp {
@@ -234,6 +251,86 @@ final class DispatchLinkResolver: @unchecked Sendable {
         return out
     }
 
+    private func collectClaudeLogFiles(minMtime: TimeInterval) -> [LogSourceFile] {
+        let fm = FileManager.default
+        guard let projFolders = try? fm.contentsOfDirectory(atPath: claudeProjectsDir) else {
+            return []
+        }
+        var files: [LogSourceFile] = []
+        for folder in projFolders where !folder.hasPrefix(".") {
+            let folderPath = (claudeProjectsDir as NSString).appendingPathComponent(folder)
+            guard let names = try? fm.contentsOfDirectory(atPath: folderPath) else { continue }
+            for fn in names where fn.hasSuffix(".jsonl") && !fn.hasPrefix(".") {
+                let fullPath = (folderPath as NSString).appendingPathComponent(fn)
+                guard let st = FileLockProbe.statInfo(fullPath) else { continue }
+                let mtimeSec = st.mtime.timeIntervalSince1970
+                guard mtimeSec >= minMtime else { continue }
+                files.append(LogSourceFile(
+                    path: fullPath,
+                    parentProvider: .claude,
+                    parentId: String(fn.dropLast(6)),
+                    mtimeSec: mtimeSec
+                ))
+            }
+        }
+        files.sort { $0.mtimeSec > $1.mtimeSec }
+        return Array(files.prefix(maxRecentFilesPerProvider))
+    }
+
+    private func collectCodexRolloutFiles(minMtime: TimeInterval) -> [LogSourceFile] {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: codexSessionsDir),
+              let enumerator = fm.enumerator(
+                  at: URL(fileURLWithPath: codexSessionsDir),
+                  includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
+                  options: [.skipsHiddenFiles]
+              ) else {
+            return []
+        }
+        var files: [LogSourceFile] = []
+        for case let fileURL as URL in enumerator {
+            let name = fileURL.lastPathComponent
+            guard name.hasPrefix("rollout-"), name.hasSuffix(".jsonl") else { continue }
+            guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey]),
+                  vals.isRegularFile == true,
+                  let mtime = vals.contentModificationDate else { continue }
+            let mtimeSec = mtime.timeIntervalSince1970
+            guard mtimeSec >= minMtime else { continue }
+            guard let threadId = Self.extractTrailingUUID(from: name) else { continue }
+            files.append(LogSourceFile(
+                path: fileURL.path,
+                parentProvider: .gpt,
+                parentId: threadId,
+                mtimeSec: mtimeSec
+            ))
+        }
+        files.sort { $0.mtimeSec > $1.mtimeSec }
+        return Array(files.prefix(maxRecentFilesPerProvider))
+    }
+
+    private func collectAntigravityTranscriptFiles(minMtime: TimeInterval) -> [LogSourceFile] {
+        let fm = FileManager.default
+        guard let convIds = try? fm.contentsOfDirectory(atPath: antigravityBrainDir) else {
+            return []
+        }
+        var files: [LogSourceFile] = []
+        for cid in convIds where !cid.hasPrefix(".") {
+            let fullPath = (antigravityBrainDir as NSString)
+                .appendingPathComponent("\(cid)/.system_generated/logs/transcript.jsonl")
+            guard let st = FileLockProbe.statInfo(fullPath) else { continue }
+            let mtimeSec = st.mtime.timeIntervalSince1970
+            guard mtimeSec >= minMtime else { continue }
+            files.append(LogSourceFile(
+                path: fullPath,
+                parentProvider: .antigravity,
+                parentId: cid,
+                mtimeSec: mtimeSec
+            ))
+        }
+        files.sort { $0.mtimeSec > $1.mtimeSec }
+        return Array(files.prefix(maxRecentFilesPerProvider))
+    }
+
     private static let uuidRegex: NSRegularExpression = {
         try! NSRegularExpression(
             pattern: #"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"#,
@@ -241,43 +338,77 @@ final class DispatchLinkResolver: @unchecked Sendable {
         )
     }()
 
-    /// 高置信度派发锚点（命中后仅在锚点后 180 字符窗口内提取 UUID，避免对大日志做全文正则回溯）
-    private static let dispatchAnchors: [String] = [
-        "anti-watch.sh watch",
-        "anti-mark-read.sh",
-        "anti-dispatch.sh send",
-        "Created conversation",
-        "send-message ",
-        "get-conversation "
+    private static let claudeSessionIdRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: #"(?:local_)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"#,
+            options: [.caseInsensitive]
+        )
+    }()
+
+    private static func extractTrailingUUID(from fileName: String) -> String? {
+        let ns = fileName as NSString
+        let matches = uuidRegex.matches(in: fileName, options: [], range: NSRange(location: 0, length: ns.length))
+        guard let last = matches.last else { return nil }
+        return ns.substring(with: last.range).lowercased()
+    }
+
+    private struct DispatchAnchorRule {
+        let anchor: String
+        let targetProvider: SessionProviderKind
+        let useClaudeIdRegex: Bool
+    }
+
+    /// 跨端高置信度派发锚点（命中后仅在锚点后 180 字符窗口内提取目标会话 ID，避免大日志全文回溯）
+    private static let dispatchRules: [DispatchAnchorRule] = [
+        // 派发给 Antigravity
+        .init(anchor: "anti-watch.sh watch", targetProvider: .antigravity, useClaudeIdRegex: false),
+        .init(anchor: "anti-mark-read.sh", targetProvider: .antigravity, useClaudeIdRegex: false),
+        .init(anchor: "anti-dispatch.sh send", targetProvider: .antigravity, useClaudeIdRegex: false),
+        .init(anchor: "Created conversation", targetProvider: .antigravity, useClaudeIdRegex: false),
+        .init(anchor: "send-message ", targetProvider: .antigravity, useClaudeIdRegex: false),
+        .init(anchor: "get-conversation ", targetProvider: .antigravity, useClaudeIdRegex: false),
+        // 派发给 Codex / GPT
+        .init(anchor: "codex exec resume ", targetProvider: .gpt, useClaudeIdRegex: false),
+        .init(anchor: "codex://threads/", targetProvider: .gpt, useClaudeIdRegex: false),
+        // 派发给 Claude
+        .init(anchor: "claude --resume ", targetProvider: .claude, useClaudeIdRegex: true),
+        .init(anchor: "claude -r ", targetProvider: .claude, useClaudeIdRegex: true),
+        .init(anchor: "claude://code/continue?session=", targetProvider: .claude, useClaudeIdRegex: true)
     ]
 
     /// 单文件最多读取末尾 1.5 MB（兼顾 200MB+ 大日志的毫秒级性能与近期派发覆盖）
     private static let maxTailBytes: Int = 1_500_000
 
-    private func extractDispatchedAntigravityIds(from jsonlPath: String) -> [String] {
+    private func extractDispatchedChildren(from jsonlPath: String) -> [DispatchedChild] {
         jsonlCache.getOrParse(path: jsonlPath) {
             guard let text = FileLockProbe.readTail(path: jsonlPath, maxBytes: Self.maxTailBytes),
                   !text.isEmpty else {
                 return []
             }
             // 快速预检：无任何派发关键字直接 O(n) 返回
-            guard text.contains("anti-watch")
-                    || text.contains("anti-dispatch")
-                    || text.contains("anti-mark-read")
-                    || text.contains("agentapi")
-                    || text.contains("Created conversation") else {
-                return []
-            }
+            let hasAnyHint = text.contains("anti-watch")
+                || text.contains("anti-dispatch")
+                || text.contains("anti-mark-read")
+                || text.contains("agentapi")
+                || text.contains("Created conversation")
+                || text.contains("send-message ")
+                || text.contains("get-conversation ")
+                || text.contains("codex exec resume ")
+                || text.contains("codex://threads/")
+                || text.contains("claude --resume ")
+                || text.contains("claude -r ")
+                || text.contains("claude://code/continue?session=")
+            guard hasAnyHint else { return [] }
 
             let nsText = text as NSString
             let totalLen = nsText.length
-            var matched = Set<String>()
+            var matched = Set<DispatchedChild>()
 
-            for anchor in Self.dispatchAnchors {
+            for rule in Self.dispatchRules {
                 var searchLoc = 0
                 while searchLoc < totalLen {
                     let found = nsText.range(
-                        of: anchor,
+                        of: rule.anchor,
                         options: [],
                         range: NSRange(location: searchLoc, length: totalLen - searchLoc)
                     )
@@ -287,13 +418,14 @@ final class DispatchLinkResolver: @unchecked Sendable {
                     if winLen >= 36 {
                         let snippet = nsText.substring(with: NSRange(location: winStart, length: winLen))
                         let snippetLen = (snippet as NSString).length
-                        for m in Self.uuidRegex.matches(
+                        let regex = rule.useClaudeIdRegex ? Self.claudeSessionIdRegex : Self.uuidRegex
+                        for m in regex.matches(
                             in: snippet,
                             options: [],
                             range: NSRange(location: 0, length: snippetLen)
                         ) {
                             let cid = (snippet as NSString).substring(with: m.range).lowercased()
-                            matched.insert(cid)
+                            matched.insert(DispatchedChild(provider: rule.targetProvider, childId: cid))
                         }
                     }
                     searchLoc = found.location + found.length

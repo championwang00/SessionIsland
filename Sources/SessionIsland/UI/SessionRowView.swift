@@ -24,7 +24,7 @@ struct SessionRowView: View {
             if isChild {
                 TreeBranchConnectorView(isLastChild: isLastChild)
                     .frame(width: 24)
-                    .padding(.leading, innerInset)
+                    .padding(.leading, innerInset + CGFloat(min(max(0, depth - 1), 3)) * 16)
             }
 
             rowContent

@@ -445,15 +445,32 @@ final class SessionNavigator {
     }
 
     static func fallbackParentDeepLink(for parentKey: String?) -> (url: URL, bundleId: String)? {
-        guard let parentKey, parentKey.hasPrefix("claude:") else { return nil }
-        let localId = String(parentKey.dropFirst("claude:".count))
-        guard localId.hasPrefix("local_"),
-              !localId.contains(" "),
-              let encoded = localId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "claude://code/continue?session=\(encoded)&source=spotlight") else {
-            return nil
+        guard let parentKey else { return nil }
+        if parentKey.hasPrefix("claude:") {
+            let localId = String(parentKey.dropFirst("claude:".count))
+            guard localId.hasPrefix("local_"),
+                  !localId.contains(" "),
+                  let encoded = localId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+                  let url = URL(string: "claude://code/continue?session=\(encoded)&source=spotlight") else {
+                return nil
+            }
+            return (url, SessionProviderKind.claude.bundleIdentifier)
         }
-        return (url, SessionProviderKind.claude.bundleIdentifier)
+        if parentKey.hasPrefix("gpt:") {
+            var threadId = String(parentKey.dropFirst("gpt:".count))
+            if threadId.hasPrefix("exec:") {
+                threadId = String(threadId.dropFirst("exec:".count))
+            }
+            guard threadId.range(
+                of: #"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"#,
+                options: .regularExpression
+            ) != nil,
+                  let url = URL(string: "codex://threads/\(threadId)") else {
+                return nil
+            }
+            return (url, SessionProviderKind.gpt.bundleIdentifier)
+        }
+        return nil
     }
 
     static func resolveExecJumpTarget(

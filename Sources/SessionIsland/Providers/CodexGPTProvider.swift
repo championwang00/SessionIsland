@@ -1131,6 +1131,94 @@ struct CodexGPTProvider: Sendable {
         return items
     }
 
+    /// 当 `includeIdleHistory == false` 时，为活跃子任务补齐处于空闲态的 Codex / GPT 父会话上下文节点
+    func loadContextParentItems(forIds targetIds: Set<String>) -> [SessionItem] {
+        let safeIds = targetIds.map { $0.lowercased() }.filter { Self.isUUIDString($0) }
+        guard !safeIds.isEmpty else { return [] }
+        let inClause = safeIds.map { "'\($0)'" }.joined(separator: ",")
+        let catalogEntries = fetchCatalogEntries()
+
+        var itemsById: [String: SessionItem] = [:]
+        if FileManager.default.fileExists(atPath: stateDBPath) {
+            let sql = """
+            SELECT id, title, preview, cwd, updated_at
+            FROM threads
+            WHERE archived = 0 AND lower(id) IN (\(inClause));
+            """
+            for row in SQLiteReader.query(path: stateDBPath, sql: sql) {
+                guard let id = row["id"]?.stringValue, !id.isEmpty else { continue }
+                let hostInfo = catalogEntries[id]
+                let hostId = hostInfo?.hostId ?? "local"
+                let isChatGPTCloud = isChatGPTCloudHost(hostInfo)
+                let rawTitle = (hostInfo?.displayTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                    ? hostInfo!.displayTitle
+                    : (row["title"]?.stringValue ?? "")
+                let cleanTitle = TextSanitizer.cleanPreview(rawTitle, maxLength: 60)
+                let cwd = row["cwd"]?.stringValue
+                let wsPath = (cwd?.isEmpty == false) ? cwd : hostInfo?.cwd
+                let wsName = wsPath.map { URL(fileURLWithPath: $0).lastPathComponent }
+                let updated = DateParser.dateFromUnix(row["updated_at"]?.doubleValue) ?? hostInfo?.updatedAt ?? Date()
+                let deepLink = makeCodexDeepLink(threadId: id, hostId: hostId, isChatGPTCloud: isChatGPTCloud)
+                itemsById[id.lowercased()] = SessionItem(
+                    key: "gpt:\(id)",
+                    rawId: id,
+                    provider: .gpt,
+                    title: cleanTitle.isEmpty ? "ChatGPT 会话 \(id.prefix(8))" : cleanTitle,
+                    subtitle: wsName ?? "GPT",
+                    phase: .idleRead,
+                    updatedAt: updated,
+                    lastUsedAt: updated,
+                    lastUserInputAt: nil,
+                    workspacePath: wsPath,
+                    projectId: nil,
+                    hostId: hostId,
+                    stepCount: nil,
+                    subagentCount: 0,
+                    isCurrentlyFocusedInClient: false,
+                    isAutomation: false,
+                    isMarkedUnread: false,
+                    deepLinkURL: deepLink,
+                    filterPageURL: isChatGPTCloud ? "https://chatgpt.com/codex" : "codex://launch",
+                    fallbackWebURL: isChatGPTCloud ? "https://chatgpt.com/c/\(id)" : nil,
+                    explain: "context parent for active child"
+                )
+            }
+        }
+
+        // 兜底：若目标仅存在于 codex.db catalog（例如云端会话）
+        for id in safeIds where itemsById[id] == nil {
+            guard let entry = catalogEntries.first(where: { $0.key.lowercased() == id })?.value else { continue }
+            let isChatGPTCloud = isChatGPTCloudHost(entry)
+            let cleanTitle = TextSanitizer.cleanPreview(entry.displayTitle, maxLength: 60)
+            let wsName = entry.cwd.map { URL(fileURLWithPath: $0).lastPathComponent }
+            let deepLink = makeCodexDeepLink(threadId: entry.threadId, hostId: entry.hostId, isChatGPTCloud: isChatGPTCloud)
+            itemsById[id] = SessionItem(
+                key: "gpt:\(entry.threadId)",
+                rawId: entry.threadId,
+                provider: .gpt,
+                title: cleanTitle.isEmpty ? "GPT 会话 \(entry.threadId.prefix(8))" : cleanTitle,
+                subtitle: wsName ?? "GPT",
+                phase: .idleRead,
+                updatedAt: entry.updatedAt,
+                lastUsedAt: entry.updatedAt,
+                lastUserInputAt: nil,
+                workspacePath: entry.cwd,
+                projectId: nil,
+                hostId: entry.hostId,
+                stepCount: nil,
+                subagentCount: 0,
+                isCurrentlyFocusedInClient: false,
+                isAutomation: false,
+                isMarkedUnread: false,
+                deepLinkURL: deepLink,
+                filterPageURL: isChatGPTCloud ? "https://chatgpt.com/codex" : "codex://launch",
+                fallbackWebURL: isChatGPTCloud ? "https://chatgpt.com/c/\(entry.threadId)" : nil,
+                explain: "context parent from catalog"
+            )
+        }
+        return Array(itemsById.values)
+    }
+
     // MARK: - Sub-queries
 
     private struct LocalThreadRow {

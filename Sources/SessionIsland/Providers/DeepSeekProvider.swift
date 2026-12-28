@@ -178,6 +178,58 @@ struct DeepSeekProvider: Sendable {
         return actionable + idle
     }
 
+    /// 当 `includeIdleHistory == false` 时，为活跃子任务补齐处于空闲态的 DeepSeek 父会话上下文节点
+    func loadContextParentItems(forIds targetIds: Set<String>) -> [SessionItem] {
+        guard !targetIds.isEmpty, FileManager.default.fileExists(atPath: projCacheSessionsDir) else { return [] }
+        let wsMeta = parseWorkspaceMetadata()
+        var items: [SessionItem] = []
+        for sessionId in targetIds where !sessionId.contains("/") && !wsMeta.archivedSessionIds.contains(sessionId) {
+            let fullPath = (projCacheSessionsDir as NSString).appendingPathComponent("\(sessionId).json")
+            guard let cached = Self.sessionRowsCache.getOrParseWithStat(path: fullPath, parse: {
+                guard let data = try? Data(contentsOf: URL(fileURLWithPath: fullPath)),
+                      let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let record = root["record"] as? [String: Any],
+                      let rows = record["rows"] as? [String: Any] else {
+                    return nil
+                }
+                return rows
+            }) else { continue }
+            let rows = cached.value
+            let titleVal = (rows["title"] as? [String: Any])?["val"] as? String
+            let firstInputText = (((rows["titleInput"] as? [String: Any])?["val"] as? [String: Any])?["first"] as? [String: Any])?["text"] as? String
+            let title = TextSanitizer.cleanPreview((titleVal?.isEmpty == false ? titleVal : nil) ?? firstInputText ?? "DeepSeek 会话", maxLength: 60)
+            let cwd = (rows["workingDirectory"] as? [String: Any])?["val"] as? String ?? wsMeta.sessionToWorkspacePath[sessionId]
+            let wsTitle = wsMeta.sessionToWorkspaceTitle[sessionId] ?? cwd.map { URL(fileURLWithPath: $0).lastPathComponent }
+            let mtime = cached.stat.mtime
+            items.append(
+                SessionItem(
+                    key: "deepseek:\(sessionId)",
+                    rawId: sessionId,
+                    provider: .deepseek,
+                    title: title,
+                    subtitle: wsTitle ?? "DeepSeek Harness",
+                    phase: .idleRead,
+                    updatedAt: mtime,
+                    lastUsedAt: mtime,
+                    lastUserInputAt: nil,
+                    workspacePath: cwd,
+                    projectId: nil,
+                    hostId: nil,
+                    stepCount: nil,
+                    subagentCount: 0,
+                    isCurrentlyFocusedInClient: false,
+                    isAutomation: false,
+                    isMarkedUnread: false,
+                    deepLinkURL: "dsh://open",
+                    filterPageURL: "dsh://open",
+                    fallbackWebURL: nil,
+                    explain: "context parent for active child"
+                )
+            )
+        }
+        return items
+    }
+
     private struct WorkspaceMeta {
         var archivedSessionIds = Set<String>()
         var sessionToWorkspacePath: [String: String] = [:]
