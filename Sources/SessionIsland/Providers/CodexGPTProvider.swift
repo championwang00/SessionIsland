@@ -980,6 +980,46 @@ struct CodexGPTProvider: Sendable {
         return generic.contains(normalizedPath)
     }
 
+    struct ExecParentCandidate: Sendable, Equatable {
+        let pid: pid_t
+        let key: String
+        let cwd: String?
+        let updatedAtSec: TimeInterval
+    }
+
+    /// 当嵌套 `codex exec` 脱离进程树（PPID=1）时，仅按「严格子目录」关系兜底归属到父 `codex exec`：
+    /// 绝不允许同目录兄弟 `codex exec` 互认父子，防止成环或误挂。
+    static func matchExecParentKeyByStrictSubdirCwd(
+        execCwd: String?,
+        execPid: pid_t,
+        candidates: [ExecParentCandidate],
+        homeDirectory: String = NSHomeDirectory()
+    ) -> String? {
+        guard let normExec = normalizePathForMatch(execCwd) else { return nil }
+        let execDepth = normExec.split(separator: "/").count
+
+        typealias Rank = (depthDiff: Int, negCandDepth: Int, negUpdatedAt: TimeInterval)
+        var best: (rank: Rank, key: String)?
+
+        for cand in candidates {
+            guard cand.pid != execPid, let normCand = normalizePathForMatch(cand.cwd) else { continue }
+            guard normExec.hasPrefix(normCand + "/") else { continue }
+            guard !isGenericDirectoryForParentMatch(normCand, homeDirectory: homeDirectory) else { continue }
+
+            let candDepth = normCand.split(separator: "/").count
+            let depthDiff = max(1, execDepth - candDepth)
+            let rank: Rank = (depthDiff, -candDepth, -cand.updatedAtSec)
+            if let cur = best {
+                if rank < cur.rank {
+                    best = (rank, cand.key)
+                }
+            } else {
+                best = (rank, cand.key)
+            }
+        }
+        return best?.key
+    }
+
     /// 当 `codex exec` 脱离进程树导致祖先 PID 匹配失败时，按工作目录兜底归属到活跃的 Claude 主会话。
     /// 优先级：精确相等 > 子目录（exec 在主会话下） > 父目录（主会话在 exec 下） > 目录更近更深 > 活跃态（busy/waiting） > 更新时间最新。
     static func matchExecParentKeyByCwd(
@@ -1099,7 +1139,24 @@ struct CodexGPTProvider: Sendable {
         }
         let metaByTid = fetchExecThreadMetadata(ids: resolvedThreadIds)
 
-        var items: [SessionItem] = []
+        // 预先构建全部存活 `codex exec` 的 key 与 cwd 索引，支持二级/多级嵌套 `codex exec` 归属到父 `codex exec`
+        struct ResolvedExecInfo {
+            let proc: LiveExecProcessSnapshot
+            let threadId: String?
+            let meta: (title: String, cwd: String?, rolloutPath: String)?
+            let rolloutPath: String?
+            let rolloutStat: FileLockProbe.StatInfo?
+            let cwd: String?
+            let rawId: String
+            let key: String
+            let updatedAt: Date
+        }
+
+        var resolvedProcs: [ResolvedExecInfo] = []
+        resolvedProcs.reserveCapacity(procs.count)
+        var execKeyByPid: [pid_t: String] = [:]
+        var execParentCandidates: [ExecParentCandidate] = []
+
         for proc in procs {
             let tidFromFD = proc.openRolloutPath.flatMap { Self.extractThreadId(fromRolloutPath: $0) }
             let tidFromArgs = Self.extractResumeThreadId(from: proc.args)
@@ -1107,6 +1164,44 @@ struct CodexGPTProvider: Sendable {
             let meta = threadId.flatMap { metaByTid[$0] }
             let rolloutPath = proc.openRolloutPath ?? (meta?.rolloutPath.isEmpty == false ? meta?.rolloutPath : nil)
             let rolloutStat = rolloutPath.flatMap { FileLockProbe.statInfo($0) }
+            let cwd = meta?.cwd ?? Self.extractExecCwd(from: proc.args) ?? proc.processCwd
+            let rawId = threadId ?? "exec-pid-\(proc.pid)"
+            let key = "gpt:exec:\(rawId)"
+            let updatedAt = rolloutStat?.mtime ?? Date(timeIntervalSince1970: proc.startSeconds)
+
+            execKeyByPid[proc.pid] = key
+            execParentCandidates.append(
+                ExecParentCandidate(
+                    pid: proc.pid,
+                    key: key,
+                    cwd: cwd,
+                    updatedAtSec: updatedAt.timeIntervalSince1970
+                )
+            )
+            resolvedProcs.append(
+                ResolvedExecInfo(
+                    proc: proc,
+                    threadId: threadId,
+                    meta: meta,
+                    rolloutPath: rolloutPath,
+                    rolloutStat: rolloutStat,
+                    cwd: cwd,
+                    rawId: rawId,
+                    key: key,
+                    updatedAt: updatedAt
+                )
+            )
+        }
+
+        var items: [SessionItem] = []
+        for info in resolvedProcs {
+            let proc = info.proc
+            let meta = info.meta
+            let rolloutStat = info.rolloutStat
+            let cwd = info.cwd
+            let rawId = info.rawId
+            let key = info.key
+            let updatedAt = info.updatedAt
 
             let uptimeSec = max(0, now - proc.startSeconds)
             let stuckEval = Self.evaluateExecStuck(
@@ -1119,19 +1214,41 @@ struct CodexGPTProvider: Sendable {
                 rolloutMtime: rolloutStat?.mtime.timeIntervalSince1970
             )
 
-            let cwd = meta?.cwd ?? Self.extractExecCwd(from: proc.args) ?? proc.processCwd
             let wsName = cwd.map { URL(fileURLWithPath: $0).lastPathComponent }
             let rawTitle = (meta?.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
                 ? meta!.title
                 : (wsName.map { "Codex 子任务 · \($0)" } ?? "Codex 子任务 (PID \(proc.pid))")
             let cleanTitle = TextSanitizer.cleanPreview(rawTitle, maxLength: 60)
 
-            let pidParentKey = proc.ancestorPids.compactMap { claudeByPid[$0] }.first
+            // 沿祖先 PID 链从近到远优先归属到最近的父 `codex exec` 或 Claude 主会话；脱离进程树时先按严格子目录匹配父 `codex exec`，再按 cwd 匹配 Claude
+            var pidParentKey: String? = nil
+            var pidParentSource = "pid"
+            for ancPid in proc.ancestorPids {
+                if ancPid != proc.pid, let parentExecKey = execKeyByPid[ancPid], parentExecKey != key {
+                    pidParentKey = parentExecKey
+                    pidParentSource = "exec_pid"
+                    break
+                }
+                if let claudeKey = claudeByPid[ancPid] {
+                    pidParentKey = claudeKey
+                    pidParentSource = "pid"
+                    break
+                }
+            }
+
             let parentKey: String?
             let parentMatchSource: String
             if let pidParentKey {
                 parentKey = pidParentKey
-                parentMatchSource = "pid"
+                parentMatchSource = pidParentSource
+            } else if let execCwdParentKey = Self.matchExecParentKeyByStrictSubdirCwd(
+                execCwd: cwd,
+                execPid: proc.pid,
+                candidates: execParentCandidates,
+                homeDirectory: homeDirectory
+            ), execCwdParentKey != key {
+                parentKey = execCwdParentKey
+                parentMatchSource = "exec_cwd"
             } else if let cwdParentKey = Self.matchExecParentKeyByCwd(
                 execCwd: cwd,
                 candidates: claudeCandidates,
@@ -1143,8 +1260,6 @@ struct CodexGPTProvider: Sendable {
                 parentKey = nil
                 parentMatchSource = "none"
             }
-            let rawId = threadId ?? "exec-pid-\(proc.pid)"
-            let key = "gpt:exec:\(rawId)"
             let cpuStr = String(format: "%.1f", proc.cpuSeconds)
 
             var subParts: [String] = []
@@ -1156,7 +1271,6 @@ struct CodexGPTProvider: Sendable {
                 subParts.append("CPU \(cpuStr)s")
             }
 
-            let updatedAt = rolloutStat?.mtime ?? Date(timeIntervalSince1970: proc.startSeconds)
             let explain = stuckEval.isStuck
                 ? "codex exec pid=\(proc.pid) stuck(idle=\(stuckEval.idleMinutes)m cpu=\(cpuStr)s children=\(proc.hasChildren)) parent=\(parentMatchSource)"
                 : "codex exec pid=\(proc.pid) active(cpu=\(cpuStr)s children=\(proc.hasChildren)) parent=\(parentMatchSource)"

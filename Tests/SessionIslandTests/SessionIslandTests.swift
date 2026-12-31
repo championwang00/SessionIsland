@@ -1876,4 +1876,89 @@ final class SessionIslandTests: XCTestCase {
             combinedValue: "执行小红书日常减法工作流 jianfa-xhs-daily 4h"
         ))
     }
+
+    func testNestedCodexExecParentLinkingByPidAndStrictSubdirCwd() throws {
+        let fm = FileManager.default
+        let tempHome = fm.temporaryDirectory.appendingPathComponent("sessionisland-nested-exec-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: tempHome) }
+        try fm.createDirectory(at: tempHome.appendingPathComponent(".codex"), withIntermediateDirectories: true)
+
+        let now = Date().timeIntervalSince1970
+        let parentAId = "01a2cc12-80ff-7783-98bf-874c720b4891"
+        let parentBId = "01a2cb1e-9060-7e90-a675-a4920ba3e890"
+        let sharedDir = "/Volumes/AI-Storage/Projects/iris-ui-redesign/directions/S"
+
+        let procs: [LiveExecProcessSnapshot] = [
+            // 兄弟父 codex exec A（同目录，PPID=1）
+            LiveExecProcessSnapshot(
+                pid: 79618,
+                args: ["codex", "exec", "resume", parentAId],
+                startSeconds: now - 300,
+                cpuSeconds: 3.7,
+                hasChildren: true,
+                openRolloutPath: nil,
+                ancestorPids: [1],
+                processCwd: sharedDir
+            ),
+            // 兄弟父 codex exec B（同目录，PPID=1，不能与 A 互认父子）
+            LiveExecProcessSnapshot(
+                pid: 79615,
+                args: ["codex", "exec", "resume", parentBId],
+                startSeconds: now - 290,
+                cpuSeconds: 3.8,
+                hasChildren: true,
+                openRolloutPath: nil,
+                ancestorPids: [1],
+                processCwd: sharedDir
+            ),
+            // 场景 1：嵌套子 codex exec（通过祖先 PID 25190 -> 79618 归属到父 A）
+            LiveExecProcessSnapshot(
+                pid: 25210,
+                args: ["codex", "exec", "-m", "gpt-6-astra"],
+                startSeconds: now - 60,
+                cpuSeconds: 1.9,
+                hasChildren: true,
+                openRolloutPath: nil,
+                ancestorPids: [25190, 79618],
+                processCwd: "\(sharedDir)/outputs/lumi-e/visual-hn1n3nf3"
+            ),
+            // 场景 2：脱离进程树（PPID=1）的嵌套子 codex exec，通过严格子目录归属到父 exec
+            LiveExecProcessSnapshot(
+                pid: 25299,
+                args: ["codex", "exec", "-m", "gpt-6-astra"],
+                startSeconds: now - 40,
+                cpuSeconds: 1.2,
+                hasChildren: false,
+                openRolloutPath: nil,
+                ancestorPids: [1],
+                processCwd: "\(sharedDir)/lumi-ip/sheets/reviews/e1/3af133a84d86"
+            )
+        ]
+
+        let provider = CodexGPTProvider(
+            homeDirectory: tempHome.path,
+            assumeHostAliveForTesting: true,
+            enableLiveAX: false,
+            liveExecProcessesOverride: procs
+        )
+        let collected = try XCTUnwrap(provider.collect(frontmostBundleId: nil, preferences: AppPreferences.shared, includeIdleHistory: false))
+        let byKey = Dictionary(uniqueKeysWithValues: collected.map { ($0.key, $0) })
+
+        let itemA = try XCTUnwrap(byKey["gpt:exec:\(parentAId)"])
+        let itemB = try XCTUnwrap(byKey["gpt:exec:\(parentBId)"])
+        let childByPid = try XCTUnwrap(byKey["gpt:exec:exec-pid-25210"])
+        let childBySubdir = try XCTUnwrap(byKey["gpt:exec:exec-pid-25299"])
+
+        // 同目录兄弟绝不互相认作父子
+        XCTAssertNil(itemA.parentKey)
+        XCTAssertNil(itemB.parentKey)
+
+        // 祖先 PID 精准归属到父 codex exec A
+        XCTAssertEqual(childByPid.parentKey, itemA.key)
+        XCTAssertTrue((childByPid.explain ?? "").contains("parent=exec_pid"))
+
+        // 脱离进程树的严格子目录兜底归属到父 codex exec
+        XCTAssertTrue(childBySubdir.parentKey == itemA.key || childBySubdir.parentKey == itemB.key)
+        XCTAssertTrue((childBySubdir.explain ?? "").contains("parent=exec_cwd"))
+    }
 }

@@ -508,8 +508,22 @@ final class SessionNavigator {
         let resolvedParent: SessionItem?
         if let parentItem {
             resolvedParent = parentItem
-        } else if let pKey = item.parentKey, Thread.isMainThread {
-            resolvedParent = MainActor.assumeIsolated { SessionMonitor.shared.sessionItem(forKey: pKey) }
+        } else if Thread.isMainThread {
+            // 若直接父节点本身也是嵌套 codex exec，沿 parentKey 向上追溯至非 exec 宿主父会话（如 Claude 主会话）
+            resolvedParent = MainActor.assumeIsolated {
+                var curKey = item.parentKey
+                var visited = Set<String>([item.key])
+                for _ in 0..<4 {
+                    guard let k = curKey, !visited.contains(k) else { break }
+                    visited.insert(k)
+                    guard let candidate = SessionMonitor.shared.sessionItem(forKey: k) else { break }
+                    if candidate.hostId != "exec" {
+                        return candidate
+                    }
+                    curKey = candidate.parentKey
+                }
+                return nil
+            }
         } else {
             resolvedParent = nil
         }
