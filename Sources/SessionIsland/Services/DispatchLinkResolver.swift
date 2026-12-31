@@ -372,12 +372,13 @@ final class DispatchLinkResolver: @unchecked Sendable {
         .init(anchor: "\\\"conversationId\\\"", targetProvider: .antigravity, useClaudeIdRegex: false, lookBehind: 0, lookAhead: 80),
         .init(anchor: "send-message ", targetProvider: .antigravity, useClaudeIdRegex: false, lookBehind: 120, lookAhead: 180),
         .init(anchor: "get-conversation ", targetProvider: .antigravity, useClaudeIdRegex: false, lookBehind: 120, lookAhead: 180),
-        // 派发给 Codex / GPT
-        .init(anchor: "codex exec resume ", targetProvider: .gpt, useClaudeIdRegex: false, lookBehind: 120, lookAhead: 180),
+        // 派发给 Codex / GPT（支持带多组 -m/-i/-o 选项的长命令与 `$C exec resume` 变量写法）
+        .init(anchor: "codex exec resume ", targetProvider: .gpt, useClaudeIdRegex: false, lookBehind: 120, lookAhead: 600),
+        .init(anchor: "exec resume ", targetProvider: .gpt, useClaudeIdRegex: false, lookBehind: 120, lookAhead: 600),
         .init(anchor: "codex://threads/", targetProvider: .gpt, useClaudeIdRegex: false, lookBehind: 0, lookAhead: 80),
         // 派发给 Claude
-        .init(anchor: "claude --resume ", targetProvider: .claude, useClaudeIdRegex: true, lookBehind: 120, lookAhead: 180),
-        .init(anchor: "claude -r ", targetProvider: .claude, useClaudeIdRegex: true, lookBehind: 120, lookAhead: 180),
+        .init(anchor: "claude --resume ", targetProvider: .claude, useClaudeIdRegex: true, lookBehind: 120, lookAhead: 300),
+        .init(anchor: "claude -r ", targetProvider: .claude, useClaudeIdRegex: true, lookBehind: 120, lookAhead: 300),
         .init(anchor: "claude://code/continue?session=", targetProvider: .claude, useClaudeIdRegex: true, lookBehind: 0, lookAhead: 96)
     ]
 
@@ -400,6 +401,7 @@ final class DispatchLinkResolver: @unchecked Sendable {
                 || text.contains("send-message ")
                 || text.contains("get-conversation ")
                 || text.contains("codex exec resume ")
+                || text.contains("exec resume ")
                 || text.contains("codex://threads/")
                 || text.contains("claude --resume ")
                 || text.contains("claude -r ")
@@ -432,7 +434,18 @@ final class DispatchLinkResolver: @unchecked Sendable {
                             winStart = nlRange.location + 1
                         }
                     }
-                    let winEnd = min(totalLen, anchorEnd + rule.lookAhead)
+                    var winEnd = min(totalLen, anchorEnd + rule.lookAhead)
+                    if winEnd > anchorEnd {
+                        // 向后窗口同样限制在同一行内，避免扩大 lookAhead 后跨行误匹配到下一条日志里的无关 UUID
+                        let nlAfter = nsText.range(
+                            of: "\n",
+                            options: [],
+                            range: NSRange(location: anchorEnd, length: winEnd - anchorEnd)
+                        )
+                        if nlAfter.location != NSNotFound {
+                            winEnd = nlAfter.location
+                        }
+                    }
                     let winLen = winEnd - winStart
                     if winLen >= 36 {
                         let snippet = nsText.substring(with: NSRange(location: winStart, length: winLen))

@@ -86,14 +86,14 @@ final class ViewReceiptStore {
         lock.unlock()
     }
 
-    /// 用户点击卡片时调用：
-    /// - 原生自带已读/待处理状态的客户端 (.antigravity / .gpt / .grokBot) 绝不写入本地 ack，100% 以原 App 状态为准
+    /// 用户点击卡片并跳转成功时调用：
+    /// - 原生自带已读/待处理状态的客户端 (.gpt / .grokBot) 绝不写入本地 ack，100% 以原 App 状态为准
     /// - .running / .waitingInput 绝不压制
-    /// - .claude 处于 .completedUnread 时记录未读水位线（解决目标会话已在 Claude 当前窗口打开时 lastFocusedAt 不刷新导致未读消不掉的问题；后续有新回复自动恢复未读）
+    /// - .claude / .antigravity 处于 .completedUnread 时记录未读水位线（解决目标会话已在当前窗口打开时 lastFocusedAt / last_user_view_time 不刷新导致未读消不掉的问题；后续有新步数/时间/摘要推进自动恢复未读）
     /// - .deepseek 处于 .completedUnread 时记录点击时间
     func markCardClicked(for item: SessionItem) {
         guard item.phase == .completedUnread else { return }
-        if item.provider == .claude {
+        if item.provider == .claude || item.provider == .antigravity {
             markUnreadItemsDismissed([item])
             return
         }

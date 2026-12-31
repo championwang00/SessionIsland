@@ -757,7 +757,7 @@ final class SessionNavigator {
     }
 
     private func confirmJumpSucceeded(for item: SessionItem) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
             ViewReceiptStore.shared.markCardClicked(for: item)
             Task { @MainActor in
                 SessionMonitor.shared.refreshNow()
@@ -1314,26 +1314,89 @@ final class SessionNavigator {
         return false
     }
 
+    static func isAntigravityDialogContainer(role: String, subrole: String) -> Bool {
+        subrole == "AXDialog"
+            || subrole == "AXLandmarkDialog"
+            || subrole == "AXApplicationDialog"
+            || role == "AXSheet"
+            || role == "AXPopover"
+    }
+
+    static func isAntigravityPickerSearchInput(role: String, placeholder: String) -> Bool {
+        let isInputRole = (role == (kAXTextFieldRole as String) || role == "AXSearchField" || role == "AXComboBox")
+        guard isInputRole else { return false }
+        let ph = placeholder.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ph.contains("search")
+            || ph.contains("conversation")
+            || ph.contains("搜索")
+            || ph.contains("对话")
+    }
+
+    static func isAntigravitySidebarLandmark(subrole: String, description: String, title: String) -> (preferred: Bool, fallback: Bool) {
+        let desc = description.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let ttl = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if desc == "sidebar" || desc == "侧边栏" || desc == "边栏" || ttl == "侧边栏" || ttl == "边栏" {
+            return (true, false)
+        }
+        let isNav = (subrole == "AXLandmarkNavigation" || subrole == "AXLandmarkComplementary")
+        let isExcluded = (desc == "breadcrumb" || desc == "面包屑导航" || desc == "conversation turns" || desc == "对话轮次")
+        return (false, isNav && !isExcluded)
+    }
+
+    static func matchesAntigravityPickerResult(
+        normalizedTarget: String,
+        candidateTexts: [String],
+        combinedValue: String?
+    ) -> Bool {
+        guard !normalizedTarget.isEmpty else { return false }
+        for raw in candidateTexts {
+            let norm = raw.lowercased()
+                .replacingOccurrences(of: "…", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if norm == normalizedTarget {
+                return true
+            }
+        }
+        if let combined = combinedValue {
+            let normCombined = combined.lowercased()
+                .replacingOccurrences(of: "…", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if normCombined == normalizedTarget {
+                return true
+            }
+            if normCombined.hasPrefix(normalizedTarget) {
+                let nextIdx = normCombined.index(normCombined.startIndex, offsetBy: normalizedTarget.count)
+                if nextIdx == normCombined.endIndex || normCombined[nextIdx].isWhitespace {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     private func tryExpandAntigravitySidebarSilently(bundleId: String, item: SessionItem) -> Bool {
         var expandedAny = false
         let isStandalone = (item.projectId == nil || item.projectId?.isEmpty == true)
+        let showMorePrefixes = ["See all", "Show ", "再显示", "查看全部", "显示更多", "显示 "]
 
         if isStandalone {
-            if performButtonClick(bundleId: bundleId, exactCandidates: ["Conversations"], onlyIfCollapsed: true) {
+            if performButtonClick(bundleId: bundleId, exactCandidates: ["Conversations", "对话", "会话"], onlyIfCollapsed: true) {
                 expandedAny = true
             }
-            if performButtonClick(bundleId: bundleId, prefixCandidates: ["See all", "Show "]) {
+            if performButtonClick(bundleId: bundleId, prefixCandidates: showMorePrefixes) {
                 expandedAny = true
             }
-        } else if let ws = item.workspaceName?.trimmingCharacters(in: .whitespacesAndNewlines), !ws.isEmpty {
-            if performButtonClick(bundleId: bundleId, exactCandidates: [ws], onlyIfCollapsed: true) {
+        } else {
+            if performButtonClick(bundleId: bundleId, exactCandidates: ["Projects", "项目"], onlyIfCollapsed: true) {
                 expandedAny = true
             }
-            if performButtonClick(bundleId: bundleId, prefixCandidates: ["See all", "Show "]) {
+            if let ws = item.workspaceName?.trimmingCharacters(in: .whitespacesAndNewlines), !ws.isEmpty,
+               performButtonClick(bundleId: bundleId, exactCandidates: [ws], onlyIfCollapsed: true) {
                 expandedAny = true
             }
-        } else if performButtonClick(bundleId: bundleId, prefixCandidates: ["See all", "Show "]) {
-            expandedAny = true
+            if performButtonClick(bundleId: bundleId, prefixCandidates: showMorePrefixes) {
+                expandedAny = true
+            }
         }
 
         return expandedAny
@@ -1436,8 +1499,8 @@ final class SessionNavigator {
     }
 
     @discardableResult
-    private func performExactButtonClick(bundleId: String, candidates: [String]) -> Bool {
-        performButtonClick(bundleId: bundleId, exactCandidates: candidates)
+    private func performExactButtonClick(bundleId: String, candidates: [String], searchWholeWindow: Bool = false) -> Bool {
+        performButtonClick(bundleId: bundleId, exactCandidates: candidates, searchWholeWindow: searchWholeWindow)
     }
 
     @discardableResult
@@ -1445,7 +1508,8 @@ final class SessionNavigator {
         bundleId: String,
         exactCandidates: [String] = [],
         prefixCandidates: [String] = [],
-        onlyIfCollapsed: Bool = false
+        onlyIfCollapsed: Bool = false,
+        searchWholeWindow: Bool = false
     ) -> Bool {
         let exactTargets = Set(
             exactCandidates
@@ -1475,8 +1539,13 @@ final class SessionNavigator {
 
         let isAntigravity = (bundleId == SessionProviderKind.antigravity.bundleIdentifier)
         for root in roots {
-            let sidebars = findSidebarContainers(in: root, maxNodes: 350, skipExternalWebAreas: isAntigravity)
-            let startNodes = sidebars.isEmpty ? [root] : sidebars
+            let startNodes: [AXUIElement]
+            if searchWholeWindow {
+                startNodes = [root]
+            } else {
+                let sidebars = findSidebarContainers(in: root, maxNodes: 350, skipExternalWebAreas: isAntigravity)
+                startNodes = sidebars.isEmpty ? [root] : sidebars
+            }
             for start in startNodes {
                 var queue: [AXUIElement] = [start]
                 var head = 0
@@ -1537,15 +1606,23 @@ final class SessionNavigator {
         let pid = app.processIdentifier
         activateApp(bundleId: bundleId, appPath: item.provider.appPath)
 
-        let clickedSearchButton = performExactButtonClick(bundleId: bundleId, candidates: ["Search Conversations"])
-        if !clickedSearchButton {
-            postKeyCombo(pid: pid, keyCode: 40, flags: .maskCommand) // Cmd+K fallback
+        let preAppElement = makeAppElement(pid, enableElectron: true)
+        let pickerAlreadyOpen = (findAntigravityPickerSearchField(in: preAppElement) != nil)
+        if !pickerAlreadyOpen {
+            let clickedSearchButton = performExactButtonClick(
+                bundleId: bundleId,
+                candidates: ["Search Conversations", "搜索对话"],
+                searchWholeWindow: true
+            )
+            if !clickedSearchButton {
+                postKeyCombo(pid: pid, keyCode: 40, flags: .maskCommand) // Cmd+K fallback
+            }
         }
 
-        axQueue.asyncAfter(deadline: .now() + 0.22) { [weak self] in
+        axQueue.asyncAfter(deadline: .now() + (pickerAlreadyOpen ? 0.08 : 0.24)) { [weak self] in
             guard let self, self.isCurrentGeneration(generation) else { return }
 
-            // 阶段 4a：弹窗打开时先仅按真实 /c/<targetId> 的 AXLink 直点（绝不用泛匹配以免误点输入框）
+            // 阶段 4a：弹窗打开时先尝试精确 /c/<targetId> 链接，再尝试直接在弹窗列表(AXList)按精确标题点选（无需动剪贴板）
             if self.performAntigravityExactLinkClick(bundleId: bundleId, targetId: item.rawId, includeModals: true) {
                 self.verifyOrFallbackAfterPickerClick(
                     bundleId: bundleId,
@@ -1559,10 +1636,28 @@ final class SessionNavigator {
                 return
             }
 
+            if self.performAntigravityModalTitleClick(bundleId: bundleId, normalizedTitle: normalizedTitle) {
+                self.verifyOrFallbackAfterPickerClick(
+                    bundleId: bundleId,
+                    pid: pid,
+                    item: item,
+                    stage: "picker_direct_title",
+                    canFallbackReturn: false,
+                    generation: generation,
+                    startedAt: startedAt
+                )
+                return
+            }
+
             let appElement = self.makeAppElement(pid, enableElectron: true)
             let searchField = self.findAntigravityPickerSearchField(in: appElement)
             if let searchField {
+                _ = AXUIElementPerformAction(searchField, kAXPressAction as CFString)
                 _ = AXUIElementSetAttributeValue(searchField, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                if let existing = self.axStringAttribute(searchField, kAXValueAttribute as CFString),
+                   !existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    self.postKeyCombo(pid: pid, keyCode: 0, flags: .maskCommand) // Cmd+A 清空旧搜索词
+                }
             }
 
             // 阶段 4b：通过无损备份剪贴板 + Cmd+V 粘贴到搜索框（确保触发 React onChange 过滤），并回读校验是否真正填入
@@ -1578,7 +1673,7 @@ final class SessionNavigator {
 
             self.postKeyCombo(pid: pid, keyCode: 9, flags: .maskCommand) // Cmd+V
 
-            self.axQueue.asyncAfter(deadline: .now() + 0.10) { [weak self] in
+            self.axQueue.asyncAfter(deadline: .now() + 0.12) { [weak self] in
                 guard let self, self.isCurrentGeneration(generation) else {
                     DispatchQueue.main.async {
                         snapshot?.restore(to: NSPasteboard.general, expectedChangeCount: writtenChangeCount)
@@ -1586,8 +1681,12 @@ final class SessionNavigator {
                     return
                 }
 
-                var inputHasQuery = self.isSearchFieldPopulated(searchField: searchField, appElement: appElement)
+                var inputHasQuery = self.isSearchFieldPopulated(searchField: searchField, appElement: appElement, expectedQuery: cleanQuery)
                 if !inputHasQuery {
+                    if let searchField {
+                        _ = AXUIElementPerformAction(searchField, kAXPressAction as CFString)
+                        _ = AXUIElementSetAttributeValue(searchField, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                    }
                     _ = self.performPasteMenuAction(appElement: appElement)
                 }
 
@@ -1595,12 +1694,12 @@ final class SessionNavigator {
                     snapshot?.restore(to: NSPasteboard.general, expectedChangeCount: writtenChangeCount)
                 }
 
-                self.axQueue.asyncAfter(deadline: .now() + 0.28) { [weak self] in
+                self.axQueue.asyncAfter(deadline: .now() + 0.30) { [weak self] in
                     guard let self, self.isCurrentGeneration(generation) else { return }
 
-                    inputHasQuery = inputHasQuery || self.isSearchFieldPopulated(searchField: searchField, appElement: appElement)
+                    inputHasQuery = inputHasQuery || self.isSearchFieldPopulated(searchField: searchField, appElement: appElement, expectedQuery: cleanQuery)
 
-                    // 优先尝试真实 /c/<targetId> 的 AXLink，但必须闭环校验 URL，未切换则自动降级 Return
+                    // 优先尝试真实 /c/<targetId> 的 AXLink，再优先在弹窗 AXList 中精确点击匹配标题的项（支持 AXPress 的列表项）
                     if self.performAntigravityExactLinkClick(bundleId: bundleId, targetId: item.rawId, includeModals: true) {
                         self.verifyOrFallbackAfterPickerClick(
                             bundleId: bundleId,
@@ -1614,20 +1713,20 @@ final class SessionNavigator {
                         return
                     }
 
+                    if self.performAntigravityModalTitleClick(bundleId: bundleId, normalizedTitle: normalizedTitle) {
+                        self.verifyOrFallbackAfterPickerClick(
+                            bundleId: bundleId,
+                            pid: pid,
+                            item: item,
+                            stage: "picker_modal_title",
+                            canFallbackReturn: inputHasQuery,
+                            generation: generation,
+                            startedAt: startedAt
+                        )
+                        return
+                    }
+
                     guard inputHasQuery else {
-                        // 搜索框未能填入关键词：尝试按纯列表项标题精确点击（严格排除输入框）；未命中则 ESC 关闭弹窗
-                        if self.performAntigravityModalTitleClick(bundleId: bundleId, normalizedTitle: normalizedTitle) {
-                            self.verifyOrFallbackAfterPickerClick(
-                                bundleId: bundleId,
-                                pid: pid,
-                                item: item,
-                                stage: "picker_modal_title",
-                                canFallbackReturn: false,
-                                generation: generation,
-                                startedAt: startedAt
-                            )
-                            return
-                        }
                         self.postKeyCombo(pid: pid, keyCode: 53, flags: []) // ESC
                         JumpMetricsLogger.log(
                             provider: .antigravity,
@@ -1640,13 +1739,13 @@ final class SessionNavigator {
                         return
                     }
 
-                    // 搜索框已填入关键词：直接按 Return 选中第一条匹配结果，未命中再补一次列表项标题点击
+                    // 兜底：搜索框已填入关键词但标题未精确命中（例如标题动态更新），按 Return 选中第一条匹配结果
                     self.executePickerReturnAndVerify(
                         bundleId: bundleId,
                         pid: pid,
                         item: item,
                         normalizedTitle: normalizedTitle,
-                        allowTitleFallback: true,
+                        allowTitleFallback: false,
                         generation: generation,
                         startedAt: startedAt
                     )
@@ -1723,7 +1822,7 @@ final class SessionNavigator {
         }
     }
 
-    /// 在 Antigravity 的 Search Conversations 弹窗中按精确标题点击目标对话行（严格排除输入框及其父容器，不扫正文/侧栏/外部网页）
+    /// 在 Antigravity 的 Search Conversations 弹窗中按精确标题点击目标对话行（优先限定在 AXDialog/AXApplicationDialog 内的 AXList 中查找，兼容支持 AXPress 的 AXStaticText 列表项，严格排除输入框）
     @discardableResult
     private func performAntigravityModalTitleClick(bundleId: String, normalizedTitle: String) -> Bool {
         guard !normalizedTitle.isEmpty,
@@ -1738,7 +1837,6 @@ final class SessionNavigator {
             "AXComboBox",
             kAXTextAreaRole as String
         ]
-        // 仅允许真正的交互列表项角色（不含 AXGroup/AXStaticText，防止把搜索框父容器或静态文字当成可点击项）
         let clickableItemRoles: Set<String> = [
             kAXButtonRole as String,
             "AXLink",
@@ -1753,68 +1851,108 @@ final class SessionNavigator {
             kAXURLAttribute as CFString,
             kAXTitleAttribute as CFString,
             kAXDescriptionAttribute as CFString,
+            kAXValueAttribute as CFString,
             kAXChildrenAttribute as CFString
         ]
 
         for root in roots {
-            let dialogs = findDialogContainers(in: root, maxNodes: 800)
-            let startNodes = dialogs.isEmpty ? [root] : dialogs
-            for start in startNodes {
-                var queue: [AXUIElement] = [start]
-                var head = 0
-                var visited = 0
-                let limit = dialogs.isEmpty ? 2000 : 1200
-                while head < queue.count && visited < limit {
-                    let node = queue[head]
-                    head += 1
-                    visited += 1
+            let dialogs = findDialogContainers(in: root, maxNodes: 1000)
+            guard !dialogs.isEmpty else { continue }
+            for dialog in dialogs {
+                let lists = findListContainers(in: dialog, maxNodes: 200)
+                let startNodes = lists.isEmpty ? [dialog] : lists
+                let insideList = !lists.isEmpty
 
-                    let vals = copyMultipleAttributes(node, attrs)
-                    let role = vals[kAXRoleAttribute as CFString] as? String ?? ""
-                    if inputRoles.contains(role) { continue }
-                    if isExternalEmbeddedWebArea(role: role, urlObj: vals[kAXURLAttribute as CFString]) {
-                        continue
-                    }
-                    let subrole = vals[kAXSubroleAttribute as CFString] as? String ?? ""
-                    let descLower = (vals[kAXDescriptionAttribute as CFString] as? String ?? "").lowercased()
-                    if dialogs.isEmpty && (subrole == "AXLandmarkNavigation" || descLower == "sidebar") {
-                        continue
-                    }
+                for start in startNodes {
+                    var queue: [AXUIElement] = [start]
+                    var head = 0
+                    var visited = 0
+                    while head < queue.count && visited < 1200 {
+                        let node = queue[head]
+                        head += 1
+                        visited += 1
 
-                    let children = (vals[kAXChildrenAttribute as CFString] as? [AXUIElement]) ?? []
-                    if clickableItemRoles.contains(role) {
-                        // 仅读取自身的 title/description 和直接 AXStaticText 子节点，绝不读取 AXTextField 的 value
-                        var texts: [String] = []
-                        if let t = vals[kAXTitleAttribute as CFString] as? String { texts.append(t) }
-                        if let d = vals[kAXDescriptionAttribute as CFString] as? String { texts.append(d) }
-                        if !children.isEmpty && children.count <= 8 {
-                            let childAttrs: [CFString] = [kAXRoleAttribute as CFString, kAXValueAttribute as CFString, kAXTitleAttribute as CFString]
-                            for ch in children {
-                                let cv = copyMultipleAttributes(ch, childAttrs)
-                                let cr = cv[kAXRoleAttribute as CFString] as? String ?? ""
-                                if inputRoles.contains(cr) { continue }
-                                if cr == (kAXStaticTextRole as String) {
-                                    if let v = cv[kAXValueAttribute as CFString] as? String, !v.isEmpty { texts.append(v) }
-                                    if let t = cv[kAXTitleAttribute as CFString] as? String, !t.isEmpty { texts.append(t) }
+                        let vals = copyMultipleAttributes(node, attrs)
+                        let role = vals[kAXRoleAttribute as CFString] as? String ?? ""
+                        if inputRoles.contains(role) { continue }
+                        if isExternalEmbeddedWebArea(role: role, urlObj: vals[kAXURLAttribute as CFString]) {
+                            continue
+                        }
+
+                        let children = (vals[kAXChildrenAttribute as CFString] as? [AXUIElement]) ?? []
+                        // Antigravity 2.43+ 弹窗 AXList 内的结果行是自带 AXPress 的 AXStaticText，其第一个子 AXStaticText 为纯标题
+                        let isPressableListStaticText = insideList
+                            && role == (kAXStaticTextRole as String)
+                            && supportsPress(node)
+
+                        if clickableItemRoles.contains(role) || isPressableListStaticText {
+                            var texts: [String] = []
+                            if let t = vals[kAXTitleAttribute as CFString] as? String, !t.isEmpty { texts.append(t) }
+                            if let d = vals[kAXDescriptionAttribute as CFString] as? String, !d.isEmpty { texts.append(d) }
+                            if !children.isEmpty && children.count <= 8 {
+                                let childAttrs: [CFString] = [kAXRoleAttribute as CFString, kAXValueAttribute as CFString, kAXTitleAttribute as CFString]
+                                for ch in children {
+                                    let cv = copyMultipleAttributes(ch, childAttrs)
+                                    let cr = cv[kAXRoleAttribute as CFString] as? String ?? ""
+                                    if inputRoles.contains(cr) { continue }
+                                    if cr == (kAXStaticTextRole as String) {
+                                        if let v = cv[kAXValueAttribute as CFString] as? String, !v.isEmpty { texts.append(v) }
+                                        if let t = cv[kAXTitleAttribute as CFString] as? String, !t.isEmpty { texts.append(t) }
+                                    }
                                 }
                             }
-                        }
-                        let matched = texts.map { normalizeForMatch($0) }.contains(normalizedTitle)
-                        if matched {
-                            AXUIElementPerformAction(root, kAXRaiseAction as CFString)
-                            if triggerPress(on: node) {
-                                return true
+                            let combinedVal = vals[kAXValueAttribute as CFString] as? String
+                            if Self.matchesAntigravityPickerResult(
+                                normalizedTarget: normalizedTitle,
+                                candidateTexts: texts,
+                                combinedValue: combinedVal
+                            ) {
+                                AXUIElementPerformAction(root, kAXRaiseAction as CFString)
+                                _ = AXUIElementPerformAction(node, "AXScrollToVisible" as CFString)
+                                if AXUIElementPerformAction(node, kAXPressAction as CFString) == .success || triggerPress(on: node) {
+                                    return true
+                                }
+                            }
+                            // 已检查过 pressable 结果行，不再展开其内部纯展示子节点
+                            if isPressableListStaticText {
+                                continue
                             }
                         }
-                    }
 
-                    if !children.isEmpty {
-                        queue.append(contentsOf: children.prefix(200))
+                        if !children.isEmpty {
+                            queue.append(contentsOf: children.prefix(200))
+                        }
                     }
                 }
             }
         }
         return false
+    }
+
+    private func findListContainers(in container: AXUIElement, maxNodes: Int) -> [AXUIElement] {
+        let attrs: [CFString] = [
+            kAXRoleAttribute as CFString,
+            kAXChildrenAttribute as CFString
+        ]
+        var found: [AXUIElement] = []
+        var queue: [AXUIElement] = [container]
+        var head = 0
+        var visited = 0
+        while head < queue.count && visited < maxNodes {
+            let node = queue[head]
+            head += 1
+            visited += 1
+            let vals = copyMultipleAttributes(node, attrs)
+            let role = vals[kAXRoleAttribute as CFString] as? String ?? ""
+            if role == (kAXListRole as String) {
+                found.append(node)
+                continue
+            }
+            if let children = vals[kAXChildrenAttribute as CFString] as? [AXUIElement], !children.isEmpty {
+                queue.append(contentsOf: children.prefix(120))
+            }
+        }
+        return found
     }
 
     private func findDialogContainers(in root: AXUIElement, maxNodes: Int) -> [AXUIElement] {
@@ -1838,7 +1976,7 @@ final class SessionNavigator {
                 continue
             }
             let subrole = vals[kAXSubroleAttribute as CFString] as? String ?? ""
-            if subrole == "AXDialog" || subrole == "AXLandmarkDialog" || role == "AXSheet" || role == "AXPopover" {
+            if Self.isAntigravityDialogContainer(role: role, subrole: subrole) {
                 found.append(node)
                 continue
             }
@@ -1855,7 +1993,8 @@ final class SessionNavigator {
            let focused = focusedRef {
             let elem = focused as! AXUIElement
             let role = axStringAttribute(elem, kAXRoleAttribute as CFString) ?? ""
-            if role == (kAXTextFieldRole as String) || role == "AXSearchField" || role == "AXComboBox" {
+            let placeholder = axStringAttribute(elem, kAXPlaceholderValueAttribute as CFString) ?? ""
+            if Self.isAntigravityPickerSearchInput(role: role, placeholder: placeholder) {
                 return elem
             }
         }
@@ -1866,8 +2005,9 @@ final class SessionNavigator {
             kAXPlaceholderValueAttribute as CFString,
             kAXChildrenAttribute as CFString
         ]
+        var fallbackTextField: AXUIElement?
         for root in collectWindowRoots(for: appElement) {
-            let dialogs = findDialogContainers(in: root, maxNodes: 800)
+            let dialogs = findDialogContainers(in: root, maxNodes: 1000)
             let starts = dialogs.isEmpty ? [root] : dialogs
             for start in starts {
                 var queue: [AXUIElement] = [start]
@@ -1880,11 +2020,14 @@ final class SessionNavigator {
                     let vals = copyMultipleAttributes(node, attrs)
                     let role = vals[kAXRoleAttribute as CFString] as? String ?? ""
                     if isExternalEmbeddedWebArea(role: role, urlObj: vals[kAXURLAttribute as CFString]) { continue }
-                    if role == (kAXTextFieldRole as String) || role == "AXSearchField" || role == "AXComboBox" {
-                        let placeholder = (vals[kAXPlaceholderValueAttribute as CFString] as? String ?? "").lowercased()
-                        if placeholder.contains("search") || placeholder.contains("conversation") || !dialogs.isEmpty {
-                            return node
-                        }
+                    let placeholder = vals[kAXPlaceholderValueAttribute as CFString] as? String ?? ""
+                    if Self.isAntigravityPickerSearchInput(role: role, placeholder: placeholder) {
+                        return node
+                    }
+                    // 兜底只接受弹窗内的 AXTextField / AXSearchField，绝不误选无 placeholder 的范围筛选 AXComboBox（如 val='对话'）
+                    if !dialogs.isEmpty && fallbackTextField == nil
+                        && (role == (kAXTextFieldRole as String) || role == "AXSearchField") {
+                        fallbackTextField = node
                     }
                     if let children = vals[kAXChildrenAttribute as CFString] as? [AXUIElement], !children.isEmpty {
                         queue.append(contentsOf: children.prefix(120))
@@ -1892,22 +2035,33 @@ final class SessionNavigator {
                 }
             }
         }
-        return nil
+        return fallbackTextField
     }
 
-    private func isSearchFieldPopulated(searchField: AXUIElement?, appElement: AXUIElement) -> Bool {
-        if let field = searchField,
-           let val = axStringAttribute(field, kAXValueAttribute as CFString)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !val.isEmpty {
-            return true
+    private func isSearchFieldPopulated(searchField: AXUIElement?, appElement: AXUIElement, expectedQuery: String = "") -> Bool {
+        let queryPrefix = normalizeForMatch(String(expectedQuery.prefix(8)))
+        func matchesValue(_ rawVal: String?) -> Bool {
+            guard let val = rawVal?.trimmingCharacters(in: .whitespacesAndNewlines), !val.isEmpty else {
+                return false
+            }
+            if queryPrefix.isEmpty { return true }
+            let normVal = normalizeForMatch(val)
+            return normVal.contains(queryPrefix) || queryPrefix.hasPrefix(normVal)
+        }
+
+        if let field = searchField {
+            return matchesValue(axStringAttribute(field, kAXValueAttribute as CFString))
         }
         var focusedRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
            let focused = focusedRef {
             let elem = focused as! AXUIElement
-            if let val = axStringAttribute(elem, kAXValueAttribute as CFString)?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !val.isEmpty {
-                return true
+            let role = axStringAttribute(elem, kAXRoleAttribute as CFString) ?? ""
+            let placeholder = axStringAttribute(elem, kAXPlaceholderValueAttribute as CFString) ?? ""
+            if Self.isAntigravityPickerSearchInput(role: role, placeholder: placeholder)
+                || role == (kAXTextFieldRole as String)
+                || role == "AXSearchField" {
+                return matchesValue(axStringAttribute(elem, kAXValueAttribute as CFString))
             }
         }
         return false
@@ -2066,15 +2220,14 @@ final class SessionNavigator {
             if subrole == "AXLandmarkMain" {
                 continue
             }
-            let desc = (vals[kAXDescriptionAttribute as CFString] as? String ?? "").lowercased()
-            let title = (vals[kAXTitleAttribute as CFString] as? String ?? "").lowercased()
-            if desc == "sidebar" || desc == "侧边栏" || title == "侧边栏" {
+            let desc = vals[kAXDescriptionAttribute as CFString] as? String ?? ""
+            let title = vals[kAXTitleAttribute as CFString] as? String ?? ""
+            let landmark = Self.isAntigravitySidebarLandmark(subrole: subrole, description: desc, title: title)
+            if landmark.preferred {
                 preferred.append(node)
                 continue
             }
-            if (subrole == "AXLandmarkNavigation" || subrole == "AXLandmarkComplementary")
-                && desc != "breadcrumb"
-                && desc != "conversation turns" {
+            if landmark.fallback {
                 fallback.append(node)
                 continue
             }

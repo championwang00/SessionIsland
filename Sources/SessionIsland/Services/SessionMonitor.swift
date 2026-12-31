@@ -66,14 +66,24 @@ struct SessionCollector: Sendable {
         providers.flatMap { p in p.watchRoots.map { (p.kind, $0) } }
     }
 
-    /// P2-3：withTaskGroup 并发采集所有脏 Provider，单 Provider 300ms 超时即复用 CollectorCache 上一帧
+    private static let collectQueue = DispatchQueue(
+        label: "com.sessionisland.collector.providers",
+        qos: .utility,
+        attributes: .concurrent
+    )
+    private static let inFlightLock = NSLock()
+    private static var inFlightProviders: Set<SessionProviderKind> = []
+
+    /// P2-3：并发采集所有脏 Provider，单 Provider 超时即不阻塞返回并复用 CollectorCache 上一帧；
+    /// 后台同步采集脱离 Swift Concurrency 协作线程池，超时后完成时仍将真实结果回填至 cache，避免永远卡在旧帧
     func collectAllAsync(
         frontmostBundleId: String?,
         preferences: AppPreferences,
         includeIdleHistory: Bool,
         cache: CollectorCache? = nil,
         dirtyProviders: Set<SessionProviderKind>? = nil,
-        timeoutMs: UInt64 = 300
+        timeoutMs: UInt64 = 2000,
+        onLateCompletion: (@Sendable (SessionProviderKind) -> Void)? = nil
     ) async -> (items: [SessionItem], diagnostics: [ProviderDiagnostics]) {
         let totalState = Obs.collectSignpost.beginInterval("collectAllAsync")
         defer { Obs.collectSignpost.endInterval("collectAllAsync", totalState) }
@@ -106,7 +116,13 @@ struct SessionCollector: Sendable {
         await withTaskGroup(of: ProviderResult.self) { group in
             for provider in toRun {
                 group.addTask {
-                    await Self.runWithTimeout(provider: provider, context: context, timeoutMs: timeoutMs)
+                    await Self.runWithTimeout(
+                        provider: provider,
+                        context: context,
+                        timeoutMs: timeoutMs,
+                        cache: cache,
+                        onLateCompletion: onLateCompletion
+                    )
                 }
             }
             for await res in group {
@@ -174,33 +190,94 @@ struct SessionCollector: Sendable {
         return rest.isEmpty ? nil : (prov, rest)
     }
 
-    /// 单 Provider 超时保护（非阻塞竞速：超时即返回 items=nil + degradedReason，外层复用上一帧）
+    /// 单 Provider 超时保护（真正可脱离的并发采集：
+    /// 1) 同步采集在独立 GCD 并发队列执行，不占满 Swift Concurrency 协作线程池；
+    /// 2) 超过 timeoutMs 立即返回 items=nil 复用上一帧，不再被同步任务拖死；
+    /// 3) 同 Provider 单飞去重，慢任务最终完成时自动回填 cache 并触发轻刷新，绝不丢弃新状态）
     private static func runWithTimeout(
         provider: any SessionProvider,
         context: ProviderCollectContext,
-        timeoutMs: UInt64
+        timeoutMs: UInt64,
+        cache: CollectorCache?,
+        onLateCompletion: (@Sendable (SessionProviderKind) -> Void)?
     ) async -> ProviderResult {
-        await withTaskGroup(of: ProviderResult.self) { group in
-            group.addTask(priority: .utility) {
-                await provider.collect(context: context)
+        let kind = provider.kind
+        let alreadyRunning: Bool = {
+            inFlightLock.lock()
+            defer { inFlightLock.unlock() }
+            if inFlightProviders.contains(kind) {
+                return true
             }
-            group.addTask(priority: .utility) {
-                try? await Task.sleep(nanoseconds: timeoutMs * 1_000_000)
-                return ProviderResult(
-                    kind: provider.kind,
+            inFlightProviders.insert(kind)
+            return false
+        }()
+
+        if alreadyRunning {
+            return ProviderResult(
+                kind: kind,
+                items: nil,
+                diagnostics: ProviderDiagnostics(
+                    kind: kind,
+                    durationMs: 0,
+                    itemCount: 0,
+                    source: "in_flight_reuse_cache",
+                    degradedReason: "in_flight_reuse_cache"
+                )
+            )
+        }
+
+        return await withCheckedContinuation { continuation in
+            let stateLock = NSLock()
+            var finished = false
+
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+            timer.schedule(deadline: .now() + .milliseconds(Int(timeoutMs)))
+            timer.setEventHandler {
+                stateLock.lock()
+                if finished {
+                    stateLock.unlock()
+                    return
+                }
+                finished = true
+                stateLock.unlock()
+                timer.cancel()
+
+                continuation.resume(returning: ProviderResult(
+                    kind: kind,
                     items: nil,
                     diagnostics: ProviderDiagnostics(
-                        kind: provider.kind,
+                        kind: kind,
                         durationMs: Int(timeoutMs),
                         itemCount: 0,
                         source: "timeout",
                         degradedReason: "timeout>\(timeoutMs)ms"
                     )
-                )
+                ))
             }
-            let first = await group.next()!
-            group.cancelAll()
-            return first
+            timer.resume()
+
+            collectQueue.async {
+                let res = provider.collectSync(context: context)
+
+                inFlightLock.lock()
+                inFlightProviders.remove(kind)
+                inFlightLock.unlock()
+
+                stateLock.lock()
+                let wasTimedOut = finished
+                finished = true
+                stateLock.unlock()
+                timer.cancel()
+
+                if wasTimedOut {
+                    if let items = res.items {
+                        _ = cache?.merge(provider: kind, newItems: items)
+                        onLateCompletion?(kind)
+                    }
+                } else {
+                    continuation.resume(returning: res)
+                }
+            }
         }
     }
 
@@ -556,7 +633,9 @@ final class SessionMonitor: ObservableObject {
         // C5：面板收起且不在「最近」页时跳过全部历史计算；仅首次启动或展开在「最近」页时补算
         let includeIdleHistory = includeHistoryOverride
             ?? (!hasLoadedInitialRecent || (presentationMode == .expanded && statusFilter == .recent))
-        let effectiveDirty: Set<SessionProviderKind>? = includeIdleHistory ? nil : dirtyProviders
+        let effectiveDirty: Set<SessionProviderKind>? = (dirtyProviders?.isEmpty == true)
+            ? []
+            : (includeIdleHistory ? nil : dirtyProviders)
         let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let prefs = preferences
         let localCollector = collector
@@ -570,7 +649,12 @@ final class SessionMonitor: ObservableObject {
                 includeIdleHistory: includeIdleHistory,
                 cache: cache,
                 dirtyProviders: effectiveDirty,
-                timeoutMs: 300
+                timeoutMs: 2000,
+                onLateCompletion: { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.refreshNow(dirtyProviders: [])
+                    }
+                }
             )
             for d in diags where d.degradedReason != nil {
                 Obs.collectLog.warning("provider=\(d.kind.rawValue, privacy: .public) degraded=\(d.degradedReason ?? "", privacy: .public) ms=\(d.durationMs)")

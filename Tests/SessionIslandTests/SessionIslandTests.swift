@@ -943,6 +943,70 @@ final class SessionIslandTests: XCTestCase {
         XCTAssertEqual(afterNewTurn.first?.phase, .completedUnread)
     }
 
+    func testAntigravityCardClickDismissesUnreadUntilNextProgress() throws {
+        let suiteName = "com.sessionisland.tests.agy.click.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = ViewReceiptStore(userDefaults: defaults)
+        let t0: TimeInterval = 1_798_514_784
+        let unread = SessionItem(
+            key: "antigravity:agy-demo-1",
+            rawId: "agy-demo-1",
+            provider: .antigravity,
+            title: "LINGO 项目正式日报执行",
+            subtitle: "Lingo · 125 步",
+            phase: .completedUnread,
+            updatedAt: Date(timeIntervalSince1970: t0),
+            lastUsedAt: Date(timeIntervalSince1970: t0),
+            lastUserInputAt: nil,
+            workspacePath: "/tmp/Lingo",
+            projectId: nil,
+            hostId: nil,
+            stepCount: 125,
+            subagentCount: 0,
+            isCurrentlyFocusedInClient: false,
+            isAutomation: false,
+            isMarkedUnread: false,
+            deepLinkURL: nil,
+            filterPageURL: "antigravity://open",
+            fallbackWebURL: nil,
+            explain: "lastModified>lastView"
+        )
+
+        // 点击跳转成功（如 already_active）后，即使原 App 尚未写回 last_user_view_time，也立即消未读
+        store.markCardClicked(for: unread)
+        let afterClick = store.reconcileAndFilterDismissedUnread(items: [unread], refreshedProviders: [.antigravity])
+        XCTAssertEqual(afterClick.first?.phase, .idleRead)
+
+        // 一旦有新步数推进，自动清除水位线并恢复未读
+        let progressed = SessionItem(
+            key: unread.key,
+            rawId: unread.rawId,
+            provider: .antigravity,
+            title: unread.title,
+            subtitle: "Lingo · 126 步",
+            phase: .completedUnread,
+            updatedAt: Date(timeIntervalSince1970: t0 + 15),
+            lastUsedAt: Date(timeIntervalSince1970: t0 + 15),
+            lastUserInputAt: nil,
+            workspacePath: unread.workspacePath,
+            projectId: nil,
+            hostId: nil,
+            stepCount: 126,
+            subagentCount: 0,
+            isCurrentlyFocusedInClient: false,
+            isAutomation: false,
+            isMarkedUnread: false,
+            deepLinkURL: nil,
+            filterPageURL: unread.filterPageURL,
+            fallbackWebURL: nil,
+            explain: unread.explain
+        )
+        let afterProgress = store.reconcileAndFilterDismissedUnread(items: [progressed], refreshedProviders: [.antigravity])
+        XCTAssertEqual(afterProgress.first?.phase, .completedUnread)
+    }
+
     // MARK: - 10. 跨平台派发父子识别与树状归组
 
     func testDispatchLinkResolverAndTreeBuilder() throws {
@@ -1395,6 +1459,21 @@ final class SessionIslandTests: XCTestCase {
 
         // 1. 脱离进程树（ancestorPids = [68851, 1]）的 codex exec，应通过 cwd 子目录匹配归属到 local_iris-main
         // 2. 兄弟前缀目录 medeo-fe-os-cleanup-b 的 codex exec，不能误归到 medeo-fe 或 Desktop
+        // 3. 无 -C、无 openRolloutPath、脱离进程树的 codex exec resume（带多组 -m/-i/-o 选项），应通过 processCwd 兜底归属并提取 resume UUID
+        let resumeTid = "01a2bfa0-e3c6-74b3-a812-6af66062a170"
+        let resumeArgs = [
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+            "exec", "resume",
+            "-m", "gpt-6.3-astra",
+            "--effort", "high",
+            "--skip-git-repo-check",
+            "-i", "\(irisSub)/hand-geometry/draft.png",
+            "-i", "/tmp/ref1.jpg",
+            "-o", "tasks/motion-3.last.md",
+            resumeTid, "-"
+        ]
+        XCTAssertEqual(CodexGPTProvider.extractResumeThreadId(from: resumeArgs), resumeTid)
+
         let mockProcs: [LiveExecProcessSnapshot] = [
             LiveExecProcessSnapshot(
                 pid: 68860,
@@ -1413,6 +1492,16 @@ final class SessionIslandTests: XCTestCase {
                 hasChildren: true,
                 openRolloutPath: nil,
                 ancestorPids: [1]
+            ),
+            LiveExecProcessSnapshot(
+                pid: 31675,
+                args: resumeArgs,
+                startSeconds: nowSec - 90,
+                cpuSeconds: 2.6,
+                hasChildren: true,
+                openRolloutPath: nil,
+                ancestorPids: [1],
+                processCwd: irisSub
             )
         ]
 
@@ -1428,6 +1517,9 @@ final class SessionIslandTests: XCTestCase {
         XCTAssertEqual(byKey["gpt:exec:exec-pid-68860"]?.parentKey, "claude:local_iris-main")
         XCTAssertTrue(byKey["gpt:exec:exec-pid-68860"]?.explain?.contains("parent=cwd") ?? false)
         XCTAssertNil(byKey["gpt:exec:exec-pid-68861"]?.parentKey)
+        XCTAssertEqual(byKey["gpt:exec:\(resumeTid)"]?.parentKey, "claude:local_iris-main")
+        XCTAssertEqual(byKey["gpt:exec:\(resumeTid)"]?.workspacePath, irisSub)
+        XCTAssertTrue(byKey["gpt:exec:\(resumeTid)"]?.explain?.contains("parent=cwd") ?? false)
 
         // 验证同目录下优先选择 busy 会话、其次最新 updatedAt
         let sameDirPick = CodexGPTProvider.matchExecParentKeyByCwd(
@@ -1602,11 +1694,15 @@ final class SessionIslandTests: XCTestCase {
         let agyParentId = "44444444-4444-4444-8444-444444444444"
         let gptChildId = "55555555-5555-4555-8555-555555555555"
 
-        // 1. Claude -> GPT (codex exec resume) + shell 变量前置写法（C=<uuid>; ... anti-watch.sh watch $C）+ JSON conversationId
+        // 1. Claude -> GPT (codex exec resume + `$C exec resume` 带长参数) + shell 变量前置写法（C=<uuid>; ... anti-watch.sh watch $C）+ JSON conversationId
         let agyVarId = "66666666-6666-4666-8666-666666666666"
         let agyJsonId = "77777777-7777-4777-8777-777777777777"
+        let gptLongResumeId = "88888888-8888-4888-8888-888888888888"
+        let unrelatedNextLineId = "99999999-9999-4999-8999-999999999999"
         _ = try writeText(".claude/projects/-tmp-demo/\(claudeCliId).jsonl", """
         {"type":"assistant","content":"codex exec resume \(gptParentId) -m gpt-6.3"}
+        {"type":"assistant","content":"nohup $C exec resume -m gpt-6.3-astra --effort high --skip-git-repo-check -i /Users/demo/Desktop/iris/iris-ui-redesign/directions/S/hand-geometry/draft.png -i /private/tmp/ref1-ref2.jpg -i /private/tmp/ref3.jpg -o tasks/motion-3.last.md \(gptLongResumeId) - < tasks/motion-3.prompt.md"}
+        {"type":"assistant","content":"unrelated line \(unrelatedNextLineId)"}
         {"type":"assistant","content":"D=~/Desktop/iris; C=\(agyVarId); for i in 1 2; do ~/.claude/scripts/anti-watch.sh watch $C; done"}
         {"type":"user","content":"\\"conversationId\\": \\"\(agyJsonId)\\""}
         """)
@@ -1639,6 +1735,9 @@ final class SessionIslandTests: XCTestCase {
         let links = resolver.resolveAllLinks(forceRefresh: true)
         XCTAssertEqual(links["gpt:\(gptParentId)"]?.provider, .claude)
         XCTAssertEqual(links["gpt:\(gptParentId)"]?.parentId, claudeCliId)
+        XCTAssertEqual(links["gpt:\(gptLongResumeId)"]?.provider, .claude)
+        XCTAssertEqual(links["gpt:\(gptLongResumeId)"]?.parentId, claudeCliId)
+        XCTAssertNil(links["gpt:\(unrelatedNextLineId)"])
         XCTAssertEqual(links["antigravity:\(agyVarId)"]?.provider, .claude)
         XCTAssertEqual(links["antigravity:\(agyVarId)"]?.parentId, claudeCliId)
         XCTAssertEqual(links["antigravity:\(agyJsonId)"]?.provider, .claude)
@@ -1736,5 +1835,45 @@ final class SessionIslandTests: XCTestCase {
         let gptFallback = SessionNavigator.fallbackParentDeepLink(for: "gpt:\(gptParentId)")
         XCTAssertEqual(gptFallback?.url.absoluteString, "codex://threads/\(gptParentId)")
         XCTAssertEqual(gptFallback?.bundleId, SessionProviderKind.gpt.bundleIdentifier)
+    }
+
+    func testAntigravityLocalizedAXAndPickerMatching() {
+        // 1. 弹窗容器识别：含 Antigravity 2.43+ 的 AXApplicationDialog
+        XCTAssertTrue(SessionNavigator.isAntigravityDialogContainer(role: "AXGroup", subrole: "AXApplicationDialog"))
+        XCTAssertTrue(SessionNavigator.isAntigravityDialogContainer(role: "AXGroup", subrole: "AXDialog"))
+        XCTAssertTrue(SessionNavigator.isAntigravityDialogContainer(role: "AXSheet", subrole: ""))
+        XCTAssertFalse(SessionNavigator.isAntigravityDialogContainer(role: "AXGroup", subrole: "AXApplicationGroup"))
+
+        // 2. 搜索框识别：区分真正的搜索框与无 placeholder 的范围筛选下拉框（val='对话'）
+        XCTAssertTrue(SessionNavigator.isAntigravityPickerSearchInput(role: "AXComboBox", placeholder: "搜索对话…"))
+        XCTAssertTrue(SessionNavigator.isAntigravityPickerSearchInput(role: "AXTextField", placeholder: "Search conversations..."))
+        XCTAssertFalse(SessionNavigator.isAntigravityPickerSearchInput(role: "AXComboBox", placeholder: ""))
+        XCTAssertFalse(SessionNavigator.isAntigravityPickerSearchInput(role: "AXStaticText", placeholder: "搜索对话…"))
+
+        // 3. 侧栏 Landmark 识别：支持中文「边栏」并排除「面包屑导航」
+        let zhSidebar = SessionNavigator.isAntigravitySidebarLandmark(subrole: "AXLandmarkNavigation", description: "边栏", title: "")
+        XCTAssertTrue(zhSidebar.preferred)
+        XCTAssertFalse(zhSidebar.fallback)
+
+        let zhBreadcrumb = SessionNavigator.isAntigravitySidebarLandmark(subrole: "AXLandmarkNavigation", description: "面包屑导航", title: "")
+        XCTAssertFalse(zhBreadcrumb.preferred)
+        XCTAssertFalse(zhBreadcrumb.fallback)
+
+        // 4. 弹窗 AXList 结果项标题匹配：支持纯标题子节点全等及合并值完整前缀匹配
+        XCTAssertTrue(SessionNavigator.matchesAntigravityPickerResult(
+            normalizedTarget: "执行小红书日常减法工作流",
+            candidateTexts: ["执行小红书日常减法工作流", "jianfa-xhs-daily", "4h"],
+            combinedValue: "执行小红书日常减法工作流 jianfa-xhs-daily 4h"
+        ))
+        XCTAssertTrue(SessionNavigator.matchesAntigravityPickerResult(
+            normalizedTarget: "anti creativity filter bug",
+            candidateTexts: [],
+            combinedValue: "Anti Creativity Filter Bug session 管理 2m"
+        ))
+        XCTAssertFalse(SessionNavigator.matchesAntigravityPickerResult(
+            normalizedTarget: "执行小红书",
+            candidateTexts: ["执行小红书日常减法工作流"],
+            combinedValue: "执行小红书日常减法工作流 jianfa-xhs-daily 4h"
+        ))
     }
 }

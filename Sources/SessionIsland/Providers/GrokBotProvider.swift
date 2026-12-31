@@ -388,7 +388,7 @@ struct GrokBotProvider: Sendable {
         }
 
         let appElem = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(appElem, 0.35)
+        AXUIElementSetMessagingTimeout(appElem, 0.2)
         AXUIElementSetAttributeValue(appElem, "AXManualAccessibility" as CFString, kCFBooleanTrue)
 
         var windowsRef: CFTypeRef?

@@ -24,12 +24,16 @@ struct ProviderResult: Sendable {
 protocol SessionProvider: Sendable {
     var kind: SessionProviderKind { get }
     var watchRoots: [String] { get }
+    func collectSync(context: ProviderCollectContext) -> ProviderResult
     func collect(context: ProviderCollectContext) async -> ProviderResult
     /// 当 `includeIdleHistory == false` 时，为活跃跨端子任务按 ID 补齐处于空闲态的父会话上下文节点
     func loadContextParentItems(forIds targetIds: Set<String>) -> [SessionItem]
 }
 
 extension SessionProvider {
+    func collect(context: ProviderCollectContext) async -> ProviderResult {
+        collectSync(context: context)
+    }
     func loadContextParentItems(forIds targetIds: Set<String>) -> [SessionItem] { [] }
 }
 
@@ -43,7 +47,7 @@ extension AntigravityProvider: SessionProvider {
         return [(home as NSString).appendingPathComponent(".gemini/antigravity")]
     }
 
-    func collect(context: ProviderCollectContext) async -> ProviderResult {
+    func collectSync(context: ProviderCollectContext) -> ProviderResult {
         let t0 = Date()
         let s = Obs.collectSignpost.beginInterval("provider", "antigravity")
         let items = collect(
@@ -75,7 +79,7 @@ extension CodexGPTProvider: SessionProvider {
         return [(home as NSString).appendingPathComponent(".codex")]
     }
 
-    func collect(context: ProviderCollectContext) async -> ProviderResult {
+    func collectSync(context: ProviderCollectContext) -> ProviderResult {
         let t0 = Date()
         let s = Obs.collectSignpost.beginInterval("provider", "gpt")
         let items = collect(
@@ -107,7 +111,7 @@ extension GrokBotProvider: SessionProvider {
         return [(home as NSString).appendingPathComponent("Library/Application Support/Grok Bot/sand-client-persistence")]
     }
 
-    func collect(context: ProviderCollectContext) async -> ProviderResult {
+    func collectSync(context: ProviderCollectContext) -> ProviderResult {
         let t0 = Date()
         let s = Obs.collectSignpost.beginInterval("provider", "grokBot")
         let items = collect(
@@ -139,7 +143,7 @@ extension DeepSeekProvider: SessionProvider {
         return [(home as NSString).appendingPathComponent(".dsh")]
     }
 
-    func collect(context: ProviderCollectContext) async -> ProviderResult {
+    func collectSync(context: ProviderCollectContext) -> ProviderResult {
         let t0 = Date()
         let s = Obs.collectSignpost.beginInterval("provider", "deepseek")
         let items = collect(
@@ -177,7 +181,7 @@ extension ClaudeProvider: SessionProvider {
         ]
     }
 
-    func collect(context: ProviderCollectContext) async -> ProviderResult {
+    func collectSync(context: ProviderCollectContext) -> ProviderResult {
         let t0 = Date()
         let s = Obs.collectSignpost.beginInterval("provider", "claude")
         let items = collect(

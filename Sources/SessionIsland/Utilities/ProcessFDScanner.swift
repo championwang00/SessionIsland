@@ -15,6 +15,7 @@ enum ProcessFDScanner {
     private static let kPROC_PIDLISTFDS: Int32 = 1
     private static let kPROC_PIDTBSDINFO: Int32 = 3
     private static let kPROC_PIDTASKINFO: Int32 = 4
+    private static let kPROC_PIDVNODEPATHINFO: Int32 = 9
     private static let kPROC_PIDFDVNODEPATHINFO: Int32 = 2
     private static let kPROX_FDTYPE_VNODE: UInt32 = 1
     private static let kPATH_MAX = 4 * 1024
@@ -36,6 +37,19 @@ enum ProcessFDScanner {
         let len = proc_pidpath(pid, &buf, UInt32(buf.count))
         guard len > 0 else { return nil }
         return String(cString: buf)
+    }
+
+    /// 读取进程当前工作目录（基于 PROC_PIDVNODEPATHINFO，零 fork、零侵入）
+    static func currentWorkingDirectory(pid: pid_t) -> String? {
+        var vinfo = proc_vnodepathinfo()
+        let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
+        let r = proc_pidinfo(pid, kPROC_PIDVNODEPATHINFO, 0, &vinfo, size)
+        guard r == size else { return nil }
+        let path = withUnsafeBytes(of: vinfo.pvi_cdir.vip_path) { raw -> String in
+            let p = raw.bindMemory(to: CChar.self)
+            return String(cString: p.baseAddress!)
+        }
+        return path.isEmpty ? nil : path
     }
 
     /// 可执行文件路径以任一前缀开头的进程（5s 缓存，App 内子进程如 language_server 也会命中）

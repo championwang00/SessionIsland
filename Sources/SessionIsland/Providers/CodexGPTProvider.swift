@@ -16,6 +16,27 @@ struct LiveExecProcessSnapshot: Sendable, Equatable {
     let hasChildren: Bool
     let openRolloutPath: String?
     let ancestorPids: [pid_t]
+    let processCwd: String?
+
+    init(
+        pid: pid_t,
+        args: [String],
+        startSeconds: TimeInterval,
+        cpuSeconds: Double,
+        hasChildren: Bool,
+        openRolloutPath: String?,
+        ancestorPids: [pid_t],
+        processCwd: String? = nil
+    ) {
+        self.pid = pid
+        self.args = args
+        self.startSeconds = startSeconds
+        self.cpuSeconds = cpuSeconds
+        self.hasChildren = hasChildren
+        self.openRolloutPath = openRolloutPath
+        self.ancestorPids = ancestorPids
+        self.processCwd = processCwd
+    }
 }
 
 struct CodexGPTProvider: Sendable {
@@ -762,14 +783,54 @@ struct CodexGPTProvider: Sendable {
 
     static func extractResumeThreadId(from args: [String]) -> String? {
         guard let execIdx = args.firstIndex(of: "exec") else { return nil }
-        var i = execIdx + 1
+        var resumeIdx: Int?
+        for i in (execIdx + 1)..<args.count {
+            if args[i] == "--" { break }
+            if args[i] == "resume" {
+                resumeIdx = i
+                break
+            }
+        }
+        guard let start = resumeIdx else { return nil }
+
+        // 常见带值选项（如 `codex exec resume -m gpt-6.3-astra --effort high -i img.png -o out.md <uuid> -`）
+        let flagsWithValue: Set<String> = [
+            "-m", "--model", "-c", "--config", "-C", "--cd",
+            "-i", "--image", "-o", "--output-last-message",
+            "-s", "--sandbox", "-p", "--profile",
+            "--effort", "--service-tier", "--color", "--output-schema"
+        ]
+
+        var i = start + 1
         while i < args.count {
             let arg = args[i]
-            if arg == "resume", i + 1 < args.count {
-                let next = args[i + 1]
-                if isUUIDString(next) { return next.lowercased() }
+            if arg == "--" {
+                i += 1
+                while i < args.count {
+                    if isUUIDString(args[i]) { return args[i].lowercased() }
+                    i += 1
+                }
+                break
+            }
+            if flagsWithValue.contains(arg) {
+                i += 2
+                continue
+            }
+            if arg.hasPrefix("-") {
+                i += 1
+                continue
+            }
+            if isUUIDString(arg) {
+                return arg.lowercased()
             }
             i += 1
+        }
+
+        // 兜底：兼容未来新增未知选项，扫描 resume 之后任意严格 36 字符 UUID 参数
+        for j in (start + 1)..<args.count {
+            if isUUIDString(args[j]) {
+                return args[j].lowercased()
+            }
         }
         return nil
     }
@@ -867,6 +928,7 @@ struct CodexGPTProvider: Sendable {
             }
             let rolloutPath = openRollouts.sorted().last
             let ancestors = ProcessFDScanner.ancestorPids(of: pid, maxDepth: 10)
+            let procCwd = ProcessFDScanner.currentWorkingDirectory(pid: pid)
             out.append(
                 LiveExecProcessSnapshot(
                     pid: pid,
@@ -875,7 +937,8 @@ struct CodexGPTProvider: Sendable {
                     cpuSeconds: cpu,
                     hasChildren: hasChildren,
                     openRolloutPath: rolloutPath,
-                    ancestorPids: ancestors
+                    ancestorPids: ancestors,
+                    processCwd: procCwd
                 )
             )
         }
@@ -1056,7 +1119,7 @@ struct CodexGPTProvider: Sendable {
                 rolloutMtime: rolloutStat?.mtime.timeIntervalSince1970
             )
 
-            let cwd = meta?.cwd ?? Self.extractExecCwd(from: proc.args)
+            let cwd = meta?.cwd ?? Self.extractExecCwd(from: proc.args) ?? proc.processCwd
             let wsName = cwd.map { URL(fileURLWithPath: $0).lastPathComponent }
             let rawTitle = (meta?.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
                 ? meta!.title
@@ -1679,7 +1742,7 @@ struct CodexGPTProvider: Sendable {
         }
 
         let appElem = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(appElem, 0.35)
+        AXUIElementSetMessagingTimeout(appElem, 0.2)
         AXUIElementSetAttributeValue(appElem, "AXManualAccessibility" as CFString, kCFBooleanTrue)
 
         var windowsRef: CFTypeRef?
