@@ -372,9 +372,10 @@ final class DispatchLinkResolver: @unchecked Sendable {
         .init(anchor: "\\\"conversationId\\\"", targetProvider: .antigravity, useClaudeIdRegex: false, lookBehind: 0, lookAhead: 80),
         .init(anchor: "send-message ", targetProvider: .antigravity, useClaudeIdRegex: false, lookBehind: 120, lookAhead: 180),
         .init(anchor: "get-conversation ", targetProvider: .antigravity, useClaudeIdRegex: false, lookBehind: 120, lookAhead: 180),
-        // 派发给 Codex / GPT（支持带多组 -m/-i/-o 选项的长命令与 `$C exec resume` 变量写法）
+        // 派发给 Codex / GPT（支持 resume、新建 codex exec 启动输出的 `session id: <uuid>` 以及深链）
         .init(anchor: "codex exec resume ", targetProvider: .gpt, useClaudeIdRegex: false, lookBehind: 120, lookAhead: 600),
         .init(anchor: "exec resume ", targetProvider: .gpt, useClaudeIdRegex: false, lookBehind: 120, lookAhead: 600),
+        .init(anchor: "session id: ", targetProvider: .gpt, useClaudeIdRegex: false, lookBehind: 0, lookAhead: 48),
         .init(anchor: "codex://threads/", targetProvider: .gpt, useClaudeIdRegex: false, lookBehind: 0, lookAhead: 80),
         // 派发给 Claude
         .init(anchor: "claude --resume ", targetProvider: .claude, useClaudeIdRegex: true, lookBehind: 120, lookAhead: 300),
@@ -382,85 +383,117 @@ final class DispatchLinkResolver: @unchecked Sendable {
         .init(anchor: "claude://code/continue?session=", targetProvider: .claude, useClaudeIdRegex: true, lookBehind: 0, lookAhead: 96)
     ]
 
-    /// 单文件最多读取末尾 1.5 MB（兼顾 200MB+ 大日志的毫秒级性能与近期派发覆盖）
-    private static let maxTailBytes: Int = 1_500_000
+    /// 单文件最多读取末尾 16 MB（配合 C 级 memmem 纯字节扫描耗时仅毫秒级，避免长对话把早前派发出的子会话挤出窗口）
+    private static let maxTailBytes: Int = 16_000_000
+
+    private static let dispatchRulesUTF8: [(rule: DispatchAnchorRule, bytes: [UInt8])] = {
+        dispatchRules.map { ($0, Array($0.anchor.utf8)) }
+    }()
+
+    private static let embeddedClaudeLogMarkers: [[UInt8]] = [
+        Array("toolUseResult".utf8),
+        Array("tool_use_id".utf8)
+    ]
+
+    /// 判断 `offset` 所在行附近（±2KB）是否包含 Claude 原始 JSONL 字段，避免调试会话打印 Claude 日志时误抢父权
+    private static func lineContainsEmbeddedClaudeLog(base: UnsafePointer<UInt8>, offset: Int, totalLen: Int) -> Bool {
+        let start = max(0, offset - 2048)
+        let end = min(totalLen, offset + 2048)
+        let len = end - start
+        guard len > 0 else { return false }
+        for marker in embeddedClaudeLogMarkers {
+            if marker.withUnsafeBufferPointer({ mBuf in
+                memmem(base + start, len, mBuf.baseAddress, marker.count)
+            }) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func readTailBytes(path: String, maxBytes: Int) -> Data? {
+        guard let fh = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? fh.close() }
+        let fileSize = (try? fh.seekToEnd()) ?? 0
+        guard fileSize > 0 else { return nil }
+        let startOffset: UInt64 = fileSize > UInt64(maxBytes) ? (fileSize - UInt64(maxBytes)) : 0
+        try? fh.seek(toOffset: startOffset)
+        return try? fh.readToEnd()
+    }
 
     private func extractDispatchedChildren(from jsonlPath: String) -> [DispatchedChild] {
         jsonlCache.getOrParse(path: jsonlPath) {
-            guard let text = FileLockProbe.readTail(path: jsonlPath, maxBytes: Self.maxTailBytes),
-                  !text.isEmpty else {
+            guard let data = Self.readTailBytes(path: jsonlPath, maxBytes: Self.maxTailBytes),
+                  !data.isEmpty else {
                 return []
             }
-            // 快速预检：无任何派发关键字直接 O(n) 返回
-            let hasAnyHint = text.contains("anti-watch")
-                || text.contains("anti-dispatch")
-                || text.contains("anti-mark-read")
-                || text.contains("agentapi")
-                || text.contains("Created conversation")
-                || text.contains("conversationId")
-                || text.contains("send-message ")
-                || text.contains("get-conversation ")
-                || text.contains("codex exec resume ")
-                || text.contains("exec resume ")
-                || text.contains("codex://threads/")
-                || text.contains("claude --resume ")
-                || text.contains("claude -r ")
-                || text.contains("claude://code/continue?session=")
-            guard hasAnyHint else { return [] }
-
-            let nsText = text as NSString
-            let totalLen = nsText.length
             var matched = Set<DispatchedChild>()
+            let totalLen = data.count
 
-            for rule in Self.dispatchRules {
-                var searchLoc = 0
-                while searchLoc < totalLen {
-                    let found = nsText.range(
-                        of: rule.anchor,
-                        options: [],
-                        range: NSRange(location: searchLoc, length: totalLen - searchLoc)
-                    )
-                    if found.location == NSNotFound { break }
-                    let anchorEnd = found.location + found.length
-                    var winStart = max(0, found.location - rule.lookBehind)
-                    if rule.lookBehind > 0 && winStart < found.location {
-                        // 向前窗口限制在同一行内，避免误跨到上一条无关日志
-                        let nlRange = nsText.range(
-                            of: "\n",
-                            options: .backwards,
-                            range: NSRange(location: winStart, length: found.location - winStart)
-                        )
-                        if nlRange.location != NSNotFound {
-                            winStart = nlRange.location + 1
+            data.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+
+                for (rule, needle) in Self.dispatchRulesUTF8 {
+                    let needleLen = needle.count
+                    guard needleLen > 0, needleLen <= totalLen else { continue }
+                    var searchOffset = 0
+
+                    while searchOffset <= totalLen - needleLen {
+                        guard let foundPtr = needle.withUnsafeBufferPointer({ nBuf in
+                            memmem(base + searchOffset, totalLen - searchOffset, nBuf.baseAddress, needleLen)
+                        }) else {
+                            break
                         }
-                    }
-                    var winEnd = min(totalLen, anchorEnd + rule.lookAhead)
-                    if winEnd > anchorEnd {
-                        // 向后窗口同样限制在同一行内，避免扩大 lookAhead 后跨行误匹配到下一条日志里的无关 UUID
-                        let nlAfter = nsText.range(
-                            of: "\n",
-                            options: [],
-                            range: NSRange(location: anchorEnd, length: winEnd - anchorEnd)
-                        )
-                        if nlAfter.location != NSNotFound {
-                            winEnd = nlAfter.location
+                        let foundOffset = UnsafePointer(foundPtr.assumingMemoryBound(to: UInt8.self)) - base
+                        let anchorEnd = foundOffset + needleLen
+
+                        var winStart = max(0, foundOffset - rule.lookBehind)
+                        if rule.lookBehind > 0 && winStart < foundOffset {
+                            // 向前窗口限制在同一行内，避免误跨到上一条无关日志
+                            var p = foundOffset - 1
+                            while p >= winStart {
+                                if base[p] == 0x0A { // '\n'
+                                    winStart = p + 1
+                                    break
+                                }
+                                if p == 0 { break }
+                                p -= 1
+                            }
                         }
-                    }
-                    let winLen = winEnd - winStart
-                    if winLen >= 36 {
-                        let snippet = nsText.substring(with: NSRange(location: winStart, length: winLen))
-                        let snippetLen = (snippet as NSString).length
-                        let regex = rule.useClaudeIdRegex ? Self.claudeSessionIdRegex : Self.uuidRegex
-                        for m in regex.matches(
-                            in: snippet,
-                            options: [],
-                            range: NSRange(location: 0, length: snippetLen)
-                        ) {
-                            let cid = (snippet as NSString).substring(with: m.range).lowercased()
-                            matched.insert(DispatchedChild(provider: rule.targetProvider, childId: cid))
+
+                        var winEnd = min(totalLen, anchorEnd + rule.lookAhead)
+                        if winEnd > anchorEnd {
+                            // 向后窗口同样限制在同一行内，避免扩大 lookAhead 后跨行误匹配到下一条日志里的无关 UUID
+                            if let nlPtr = memchr(base + anchorEnd, 0x0A, winEnd - anchorEnd) {
+                                winEnd = UnsafePointer(nlPtr.assumingMemoryBound(to: UInt8.self)) - base
+                            }
                         }
+
+                        let winLen = winEnd - winStart
+                        if winLen >= 36 {
+                            let slice = Data(bytes: base + winStart, count: winLen)
+                            if let snippet = String(data: slice, encoding: .utf8) ?? String(decoding: slice, as: UTF8.self) as String? {
+                                // 防止跨端调试会话读取/打印 Claude 原始 JSONL 日志时误抢 `session id:` 的父权
+                                if rule.anchor == "session id: ",
+                                   !jsonlPath.contains("/.claude/projects/"),
+                                   Self.lineContainsEmbeddedClaudeLog(base: base, offset: foundOffset, totalLen: totalLen) {
+                                    searchOffset = anchorEnd
+                                    continue
+                                }
+                                let nsSnippet = snippet as NSString
+                                let regex = rule.useClaudeIdRegex ? Self.claudeSessionIdRegex : Self.uuidRegex
+                                for m in regex.matches(
+                                    in: snippet,
+                                    options: [],
+                                    range: NSRange(location: 0, length: nsSnippet.length)
+                                ) {
+                                    let cid = nsSnippet.substring(with: m.range).lowercased()
+                                    matched.insert(DispatchedChild(provider: rule.targetProvider, childId: cid))
+                                }
+                            }
+                        }
+                        searchOffset = anchorEnd
                     }
-                    searchLoc = anchorEnd
                 }
             }
             return Array(matched)

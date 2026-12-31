@@ -1961,4 +1961,30 @@ final class SessionIslandTests: XCTestCase {
         XCTAssertTrue(childBySubdir.parentKey == itemA.key || childBySubdir.parentKey == itemB.key)
         XCTAssertTrue((childBySubdir.explain ?? "").contains("parent=exec_cwd"))
     }
+
+    func testDispatchLinkResolverCapturesFreshCodexExecSessionIdBanner() throws {
+        let fm = FileManager.default
+        let tempHome = fm.temporaryDirectory.appendingPathComponent("sessionisland-codex-banner-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: tempHome) }
+
+        let claudeProj = tempHome.appendingPathComponent(".claude/projects/-Users-test-proj")
+        try fm.createDirectory(at: claudeProj, withIntermediateDirectories: true)
+
+        let claudeCliId = "2eb5db68-3a3c-4335-9cc7-ee0d18409bc9"
+        let freshCodexId = "01a2ccf9-5c8a-76b0-9637-ad91ba7658ba"
+        let logLine = """
+        {"type":"user","toolUseResult":{"stdout":"E3 已重新启动，进程号 86293\\nmodel: gpt-6.3-astra\\nreasoning effort: max\\nsession id: \(freshCodexId)\\n在运行"}}
+        """
+        try logLine.write(
+            to: claudeProj.appendingPathComponent("\(claudeCliId).jsonl"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let resolver = DispatchLinkResolver(homeDirectory: tempHome.path, snapshotTTL: 0)
+        let links = resolver.resolveAllLinks(forceRefresh: true)
+        let ref = try XCTUnwrap(links["gpt:\(freshCodexId)"])
+        XCTAssertEqual(ref.provider, .claude)
+        XCTAssertEqual(ref.parentId, claudeCliId)
+    }
 }

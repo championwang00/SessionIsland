@@ -413,6 +413,7 @@ final class SessionMonitor: ObservableObject {
     private var fileEventHub: FileEventHub?
     private var queuedDirtyProviders: Set<SessionProviderKind> = []
     private var queuedFullRefresh = false
+    private var queuedCacheOnlyRefresh = false
     private var isScanning = false
     private var jumpRunningCursor = 0
     private var workspaceObservers: [NSObjectProtocol] = []
@@ -622,7 +623,11 @@ final class SessionMonitor: ObservableObject {
         refreshAXTrustState()
         if isScanning {
             if let dirtyProviders {
-                queuedDirtyProviders.formUnion(dirtyProviders)
+                if dirtyProviders.isEmpty {
+                    queuedCacheOnlyRefresh = true
+                } else {
+                    queuedDirtyProviders.formUnion(dirtyProviders)
+                }
             } else {
                 queuedFullRefresh = true
             }
@@ -707,15 +712,20 @@ final class SessionMonitor: ObservableObject {
                     self.handleNewlyCompletedNotification(firstDone)
                 }
 
-                // 若扫描期间有 FSEvents 新脏事件，立刻补采
+                // 若扫描期间有 FSEvents 新脏事件或慢 Provider 迟到回填缓存，立刻补刷
                 if self.queuedFullRefresh {
                     self.queuedFullRefresh = false
                     self.queuedDirtyProviders.removeAll()
+                    self.queuedCacheOnlyRefresh = false
                     self.refreshNow()
                 } else if !self.queuedDirtyProviders.isEmpty {
                     let nextDirty = self.queuedDirtyProviders
                     self.queuedDirtyProviders.removeAll()
+                    self.queuedCacheOnlyRefresh = false
                     self.refreshNow(dirtyProviders: nextDirty)
+                } else if self.queuedCacheOnlyRefresh {
+                    self.queuedCacheOnlyRefresh = false
+                    self.refreshNow(dirtyProviders: [])
                 }
             }
         }

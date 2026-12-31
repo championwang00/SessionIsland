@@ -14,7 +14,7 @@ struct AntigravityProvider: Sendable {
     private static let liveCacheLock = NSLock()
     private static var cachedWaitingPermissionIds: Set<String> = []
     private static var cachedWaitingCheckedAt: TimeInterval = 0
-    private static let liveCacheTTL: TimeInterval = 2.5
+    private static let liveCacheTTL: TimeInterval = 6.0
 
     init(
         homeDirectory: String = NSHomeDirectory(),
@@ -356,19 +356,33 @@ struct AntigravityProvider: Sendable {
             var hasRejectOrDenyBtn = false
             var hasCancelBtn = false
 
-            while head < queue.count && visited < 500 {
+            while head < queue.count && visited < 260 {
                 let node = queue[head]
                 head += 1
                 visited += 1
 
                 let desc = axString(node, kAXDescriptionAttribute as CFString) ?? ""
-                // 跳过侧边栏与内嵌网页 Cookie 同意框，避免误抓侧边栏 /c/<uuid> 或无关按钮
-                if desc == "Sidebar" || desc == "Consent Manager" {
+                // 跳过中英文侧边栏、面包屑与内嵌网页 Cookie 同意框，避免误抓侧边栏 /c/<uuid> 或无关按钮
+                if desc == "Sidebar" || desc == "边栏" || desc == "侧边栏" || desc == "面包屑导航" || desc == "Consent Manager" {
                     continue
                 }
 
                 let role = axString(node, kAXRoleAttribute as CFString) ?? ""
-                if activeCid == nil && (role == "AXWebArea" || role == "AXLink") {
+                if role == "AXWebArea" {
+                    if let urlStr = axURLString(node) {
+                        let lowerURL = urlStr.lowercased()
+                        if activeCid == nil, let extracted = extractConversationId(from: urlStr) {
+                            activeCid = extracted
+                        }
+                        // 跳过内嵌外部浏览器网页和 data:/about: 空白页，防止耗尽节点预算和跨进程 AX IPC
+                        if lowerURL.hasPrefix("https://")
+                            || lowerURL.hasPrefix("data:")
+                            || lowerURL.hasPrefix("about:")
+                            || (lowerURL.hasPrefix("http://") && !lowerURL.hasPrefix("http://127.0.0.1") && !lowerURL.hasPrefix("http://localhost")) {
+                            continue
+                        }
+                    }
+                } else if activeCid == nil && role == "AXLink" {
                     if let urlStr = axURLString(node), let extracted = extractConversationId(from: urlStr) {
                         activeCid = extracted
                     }
